@@ -22,6 +22,9 @@ find_program(SLANGC_EXECUTABLE slangc REQUIRED)
 
 add_executable(${PROJECT_NAME}
     engine/tiny_obj_loader.h
+    engine/transform.hpp
+    engine/camera.hpp
+    engine/camera.cpp
     engine/vertex.hpp
     engine/error.hpp
     engine/error.cpp
@@ -42,6 +45,11 @@ target_compile_options(${PROJECT_NAME}
         # -Wconversion
         # -Wsign-conversion
         # -Werror
+)
+
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    GLM_FORCE_RADIANS
+    GLM_FORCE_DEPTH_ZERO_TO_ONE
 )
 
 target_link_options(${PROJECT_NAME} 
