@@ -8,6 +8,8 @@ struct ShaderData
     float3 lightPosition;
 };
 
+Sampler2D textures[];
+
 struct VertexInput
 {
     float3 position;
@@ -25,6 +27,7 @@ struct VertexOutput {
     float2 texCoord;
     float3 lightVectorEyeSpace;
     float3 viewVectorEyeSpace;
+    uint32_t instanceID;
 };
 
 [shader("vertex")]
@@ -39,6 +42,7 @@ VertexOutput main(VertexInput input, uniform ShaderData* shaderData, uint vertex
     vertexOutput.texCoord = input.texCoord;
     vertexOutput.lightVectorEyeSpace = mul(shaderData.viewMatrix, float4(shaderData.lightPosition, 1.0f)).xyz - positionEyeSpace.xyz;
     vertexOutput.viewVectorEyeSpace = -positionEyeSpace.xyz;
+    vertexOutput.instanceID = instanceID;
     return vertexOutput;
 }
 
@@ -54,8 +58,11 @@ float4 main(VertexOutput fragment) : SV_Target
     float3 ambient = 0.2f;
     float3 diffuse = max(dot(N, L), 0.0025f);
     float3 specular = pow(max(dot(R, V), 0.0f), 16.0f) * 0.75f;
-    
-    float4 colour = float4((ambient + diffuse) * fragment.colour + specular, 1.0f);
+   
+
+    float4 colour = float4((ambient + diffuse) * textures[NonUniformResourceIndex(fragment.instanceID)].Sample(fragment.texCoord).rgb + specular, 1.0f);
+    // float4 colour = float4((ambient + diffuse) * fragment.colour + specular, 1.0f);
+
     return colour;
 }
 

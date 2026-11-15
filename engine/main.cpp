@@ -12,11 +12,12 @@
 #include <ktx.h>
 #include <ktxvulkan.h>
 
-// #define CGLTF_IMPLEMENTATION
-// #include "cgltf.h"
-
 #define TINYOBJLOADER_IMPLEMENTATION
 #include "tiny_obj_loader.h"
+
+// TODO: Obj files are not good enough, using a different file format is a better choice.
+// #define CGLTF_IMPLEMENTATION
+// #include "cgltf.h"
 
 #include "log.hpp"
 #include "error.hpp"
@@ -26,14 +27,14 @@
 
 #define UNUSED(x) (void(x))
 
-// Window
+// ------------------------------------------------------------ WINDOW --------------------------------------------------------------- //
 
 uint32_t windowWidth = 960;
 uint32_t windowHeight = 640;
 
 GLFWwindow* window = nullptr;
 
-// Vulkan Context
+// ------------------------------------------------------------ VULKAN CONTEXT --------------------------------------------------------------- //
 
 constexpr uint32_t vulkanAPIMajor = 1;
 constexpr uint32_t vulkanAPIMinor = 4;
@@ -56,7 +57,7 @@ VkDevice device = VK_NULL_HANDLE;
 VkQueue queue = VK_NULL_HANDLE;
 VmaAllocator allocator = VMA_NULL;
 
-// Swapchain
+// ------------------------------------------------------------ SWAPCHAIN --------------------------------------------------------------- //
 
 VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 std::vector<VkImage> images{};
@@ -72,7 +73,7 @@ std::vector<VkSemaphore> renderCompleteSemaphores{};
 uint32_t imageIndex = 0;
 bool updateSwapchain = false;
 
-// Mesh
+// ------------------------------------------------------------ MESH --------------------------------------------------------------- //
 
 VkBuffer meshBuffer = VK_NULL_HANDLE;
 VmaAllocation meshAllocation = nullptr;
@@ -80,7 +81,7 @@ VmaAllocationInfo meshAllocationInfo{};
 uint32_t meshVertexCount = 0;
 uint32_t meshIndexCount = 0;
 
-// Transform
+// ------------------------------------------------------------ TRANSFORM --------------------------------------------------------------- //
 
 Transform transform{
     .position = glm::vec3(0.0f, 0.0f, 0.0f),
@@ -88,20 +89,20 @@ Transform transform{
     .scale = glm::vec3(1.0f, 1.0f, 1.0f),
 };
 
-// Renderer -> Command Pool
+// ------------------------------------------------------------ COMMAND POOL --------------------------------------------------------------- //
 
 constexpr uint32_t maxFrameCountInFlight = 2;
 
 VkCommandPool commandPool = VK_NULL_HANDLE;
 std::array<VkCommandBuffer, maxFrameCountInFlight> commandBuffers{};
 
-// Renderer -> Snyc Objects
+// ------------------------------------------------------------ SYNC OBJECTS --------------------------------------------------------------- //
 
 uint32_t frameIndex = 0;
 std::array<VkSemaphore, maxFrameCountInFlight> imageAcquireSemaphores{};
 std::array<VkFence, maxFrameCountInFlight> fences{};
 
-// Renderer -> Shader Data
+// ------------------------------------------------------------ SHADER DATA --------------------------------------------------------------- //
 
 struct ShaderData
 {
@@ -122,20 +123,35 @@ struct ShaderDataBuffer
 };
 std::array<ShaderDataBuffer, maxFrameCountInFlight> shaderDataBuffers;
 
-// Shader
+// ------------------------------------------------------------ SHADER --------------------------------------------------------------- //
 
 VkShaderModule shaderModule = VK_NULL_HANDLE;
 
-// Graphics Pipeline
+// ------------------------------------------------------------ GRAPHICS PIPELINE --------------------------------------------------------------- //
 
 VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 VkPipeline pipeline = VK_NULL_HANDLE;
 
-// Camera
+// ------------------------------------------------------------ TEXTURE --------------------------------------------------------------- //
 
-Camera camera(glm::vec3(0.0f, 0.0f, 6.0f), glm::identity<glm::quat>(), glm::pi<float>() / 4.0f, 0.1f, 100.0f);
+struct Texture
+{
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	VkImage image = VK_NULL_HANDLE;
+	VkImageView view = VK_NULL_HANDLE;
+	VkSampler sampler = VK_NULL_HANDLE;
+};
+Texture texture;
 
-// Callback functions for GLFW
+VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
+VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+
+// ------------------------------------------------------------ CAMERA --------------------------------------------------------------- //
+
+Camera camera(glm::vec3(0.0f, 0.0f, 6.0f), glm::identity<glm::quat>(), glm::radians(45.0f), 0.1f, 100.0f);
+
+// ------------------------------------------------------------ GLFW CALLBACKS --------------------------------------------------------------- //
 
 static void MonitorCallback(GLFWmonitor* monitor, int event) noexcept
 {
@@ -166,6 +182,8 @@ static void ErrorCallback(int error, const char* description) noexcept
     }
 }
 
+// ------------------------------------------------------------ WINDOW CALLBACKS --------------------------------------------------------------- //
+
 static void FramebufferSizeCallback(GLFWwindow* w, int width, int height) noexcept
 {
     UNUSED(w);
@@ -173,6 +191,40 @@ static void FramebufferSizeCallback(GLFWwindow* w, int width, int height) noexce
     windowHeight = static_cast<uint32_t>(height);
     updateSwapchain = true;
 }
+
+void ScrollCallback(GLFWwindow* w, double xOffset, double yOffset) noexcept
+{
+    UNUSED(w);
+    UNUSED(xOffset);
+    constexpr float mouseSensitivity = 0.1f;
+    camera.Zoom(static_cast<float>(yOffset), mouseSensitivity);
+}
+
+void CursorPositionCallback(GLFWwindow* w, double xPosition, double yPosition) noexcept
+{
+    UNUSED(w);
+    static bool isFirstMove = true;
+    static double xLastPosition = 0.0;
+    static double yLastPosition = 0.0;
+
+    if (isFirstMove)
+    {
+        xLastPosition = xPosition;
+        yLastPosition = yPosition;
+        isFirstMove = false;
+    }
+
+    const double dx = xPosition - xLastPosition;
+    const double dy = yPosition - yLastPosition;
+
+    xLastPosition = xPosition;
+    yLastPosition = yPosition;
+
+    constexpr float cursorSensitivity = 0.001f;
+    camera.Rotate(static_cast<float>(dx), static_cast<float>(dy), cursorSensitivity);
+}
+
+// ------------------------------------------------------------ VULKAN HELPER FUNCTIONS --------------------------------------------------------------- //
 
 static bool AreLayersSupported(const std::vector<const char*>& queriedLayers, const std::vector<VkLayerProperties>& supportedLayers) noexcept
 {
@@ -461,6 +513,8 @@ static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalD
     return true;
 }
 
+// ------------------------------------------------------------ SHADER HELPER FUNCTIONS --------------------------------------------------------------- //
+
 static std::vector<char> ReadShaderFile(const std::string& path) noexcept
 {
     std::vector<char> shaderCode;
@@ -543,14 +597,19 @@ int main()
 
     // -------------------------------------------------- WINDOW INITIALISATION -------------------------------------------------- // 
 
-    window = glfwCreateWindow(static_cast<int>(windowWidth), static_cast<int>(windowHeight), "GPU-Pro Project", NULL, NULL);
-    if (window == NULL)
+    window = glfwCreateWindow(static_cast<int>(windowWidth), static_cast<int>(windowHeight), "GPU-Pro Project", nullptr, nullptr);
+    if (window == nullptr)
     {
         Log::Error("WINDOW", "failed to create");
         return -1;
     }
 
+    glfwSetCursorPos(window, static_cast<double>(windowWidth)/2.0, static_cast<double>(windowHeight)/2.0);
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
     glfwSetFramebufferSizeCallback(window, FramebufferSizeCallback);
+    glfwSetScrollCallback(window, ScrollCallback);
+    glfwSetCursorPosCallback(window, CursorPositionCallback);
+    
     Log::Info("WINDOW", "created");
 
     // -------------------------------------------------- INSTANCE CREATION -------------------------------------------------- // 
@@ -568,6 +627,12 @@ int main()
 
     std::vector<const char*> requiredInstanceExtensions = {
         VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
+    #ifndef NDEBUG
+        VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+    #endif
+    #ifdef __APPLE__
+        VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
+    #endif
     };
 
     uint32_t requiredPlatformInstanceExtensionCount = 0;
@@ -577,14 +642,6 @@ int main()
     {
         requiredInstanceExtensions.emplace_back(requiredPlatformInstanceExtensions[i]);
     }
-
-#ifndef NDEBUG
-    requiredInstanceExtensions.emplace_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-#endif
-
-#ifdef __APPLE__
-    requiredInstanceExtensions.emplace_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-#endif
 
     if (!AreInstanceExtensionsSupported(requiredInstanceExtensions))
     {
@@ -910,8 +967,7 @@ int main()
         swapchainMinImageCount = surfaceCapabilities.surfaceCapabilities.maxImageCount;
     }
 
-    // Later used in the main loop
-    VkSwapchainCreateInfoKHR swapchainCreateInfo{
+    const VkSwapchainCreateInfoKHR swapchainCreateInfo{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = surface,
         .minImageCount = swapchainMinImageCount,
@@ -1057,10 +1113,66 @@ int main()
     }
     Log::Info("VULKAN", "created swapchain");
 
+    // -------------------------------------------------- COMMAND POOL CREATION -------------------------------------------------- // 
+    
+    const VkCommandPoolCreateInfo commandPoolCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = queueFamilyIndex,
+    };
+
+    if (vkCheckErrors(vkCreateCommandPool(device, &commandPoolCreateInfo, nullptr, &commandPool)) != VK_SUCCESS)
+    {
+        Log::Error("VULKAN", "failed to create command pool");
+        return -1;
+    }
+
+    VkCommandBufferAllocateInfo commandBufferAllocateInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = commandPool,
+        .commandBufferCount = maxFrameCountInFlight,
+    };
+
+    if (vkCheckErrors(vkAllocateCommandBuffers(device, &commandBufferAllocateInfo, commandBuffers.data())) != VK_SUCCESS)
+    {
+        Log::Error("VULKAN", "failed to allocate command buffers");
+        return -1;
+    }
+    Log::Info("VULKAN", "created command pool");
+
+    // -------------------------------------------------- SYNC OBJECT CREATION -------------------------------------------------- // 
+    
+    const VkSemaphoreCreateInfo imageAcquireSemaphoreCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
+    };
+
+    const VkFenceCreateInfo fenceCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        .flags = VK_FENCE_CREATE_SIGNALED_BIT
+    };
+
+    for (uint32_t i = 0; i < maxFrameCountInFlight; ++i)
+    {
+        if (vkCheckErrors(vkCreateFence(device, &fenceCreateInfo, nullptr, &fences[i])) != VK_SUCCESS)
+        {
+            Log::Error("VULKAN", "failed to create fences");
+            return -1;
+        }
+    }
+
+    for (uint32_t i = 0; i < maxFrameCountInFlight; ++i)
+    {
+        if (vkCheckErrors(vkCreateSemaphore(device, &imageAcquireSemaphoreCreateInfo, nullptr, &imageAcquireSemaphores[i])) != VK_SUCCESS)
+        {
+            Log::Error("VULKAN", "failed to create image-acquire sempahores");
+            return -1;
+        }
+    }
+    Log::Info("VULKAN", "created sync objects");
+
     // -------------------------------------------------- MESH LOADING -------------------------------------------------- // 
 
-#if 0
-    const std::string meshPath = "assets/suzanne.obj";
+    const std::string meshPath = ASSETS_DIR "/suzanne.obj";
 
     tinyobj::attrib_t meshAttributes;
     std::vector<tinyobj::shape_t> meshShapes;
@@ -1077,44 +1189,26 @@ int main()
     for (tinyobj::index_t& index : meshShapes[0].mesh.indices)
     {
         Vertex vertex{
-            .position = { meshAttributes.vertices[index.vertex_index * 3], meshAttributes.vertices[index.vertex_index * 3 + 1], meshAttributes.vertices[index.vertex_index * 3 + 2] },
-            .normal = { meshAttributes.normals[index.normal_index * 3], meshAttributes.normals[index.normal_index * 3 + 1], meshAttributes.normals[index.normal_index * 3 + 2] },
-            .tangent = { 1.0f, 0.0f, 0.0f }, // TODO: fill it later with cgltf perhaps
+            .position = {
+                meshAttributes.vertices[index.vertex_index * 3 + 0], 
+                meshAttributes.vertices[index.vertex_index * 3 + 1], 
+                meshAttributes.vertices[index.vertex_index * 3 + 2],
+            },
+            .normal = {
+                meshAttributes.normals[index.normal_index * 3 + 0],
+                meshAttributes.normals[index.normal_index * 3 + 1], 
+                meshAttributes.normals[index.normal_index * 3 + 2],
+            },
+            .tangent = { 1.0f, 0.0f, 0.0f }, // TODO: tangent vectors are needed for high visual quality
             .colour = { 0.0f, 0.0f, 0.0f }, // TODO: maybe unnecessary
-            .texCoord = { meshAttributes.texcoords[index.texcoord_index * 2], 1.0 - meshAttributes.texcoords[index.texcoord_index * 2 + 1] }
+            .texCoord = {
+                      meshAttributes.texcoords[index.texcoord_index * 2 + 0], 
+                1.0 - meshAttributes.texcoords[index.texcoord_index * 2 + 1],
+            },
         };
         vertices.push_back(vertex);
         indices.push_back(indices.size());
     }
-#else
-    const std::vector<Vertex> vertices = {
-        Vertex{
-            .position = glm::vec3(-0.5f, -0.5f,  0.0f),
-            .normal   = glm::vec3( 0.0f,  0.0f,  1.0f),
-            .tangent  = glm::vec3( 0.0f,  1.0f,  0.0f),
-            .colour   = glm::vec3( 1.0f,  0.0f,  0.0f),
-            .texCoord = glm::vec2( 0.0f,  0.0f),
-        },
-        Vertex{
-            .position = glm::vec3( 0.5f, -0.5f,  0.0f),
-            .normal   = glm::vec3( 0.0f,  0.0f,  1.0f),
-            .tangent  = glm::vec3( 0.0f,  1.0f,  0.0f),
-            .colour   = glm::vec3( 0.0f,  1.0f,  0.0f),
-            .texCoord = glm::vec2( 0.0f,  0.0f),
-        },
-        Vertex{
-            .position = glm::vec3( 0.0f,  0.4f,  0.0f),
-            .normal   = glm::vec3( 0.0f,  0.0f,  1.0f),
-            .tangent  = glm::vec3( 0.0f,  1.0f,  0.0f),
-            .colour   = glm::vec3( 0.0f,  0.0f,  1.0f),
-            .texCoord = glm::vec2( 0.0f,  0.0f),
-        },
-    };
-
-    const std::vector<uint32_t> indices = {
-        0, 1, 2,
-    };
-#endif
 
     const VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
     const VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
@@ -1146,6 +1240,248 @@ int main()
 
     Log::Info("VULKAN", "created mesh");
 
+    // -------------------------------------------------- TEXTURE LOADING -------------------------------------------------- // 
+
+	ktxTexture* ktxTexture = nullptr;
+	const std::string filename = ASSETS_DIR "/suzanne0.ktx";
+	ktxTexture_CreateFromNamedFile(filename.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &ktxTexture);
+	
+    const VkImageCreateInfo textureImageCreateInfo{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = ktxTexture_GetVkFormat(ktxTexture),
+		.extent = {.width = ktxTexture->baseWidth, .height = ktxTexture->baseHeight, .depth = 1 },
+		.mipLevels = ktxTexture->numLevels,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+		
+    const VmaAllocationCreateInfo textureAllocationCreateInfo{
+        .usage = VMA_MEMORY_USAGE_AUTO,
+    };
+		
+    vkCheckErrors(vmaCreateImage(allocator, &textureImageCreateInfo, &textureAllocationCreateInfo, &texture.image, &texture.allocation, nullptr));
+	
+    const VkImageViewCreateInfo textureImageViewCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
+        .image = texture.image, 
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, 
+        .format = textureImageCreateInfo.format, 
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
+            .levelCount = ktxTexture->numLevels, 
+            .layerCount = 1,
+        },
+    };
+	
+    vkCheckErrors(vkCreateImageView(device, &textureImageViewCreateInfo, nullptr, &texture.view));
+	
+    // Upload	
+    VkBuffer imageSourceBuffer{};
+	VmaAllocation imageSourceAllocation{};
+	
+    const VkBufferCreateInfo imageSourceBufferCreateInfo{ 
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 
+        .size = (uint32_t)ktxTexture->dataSize, 
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    };
+	
+    const VmaAllocationCreateInfo imageSourceAllocationCreateInfo{
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | 
+                 VMA_ALLOCATION_CREATE_MAPPED_BIT, 
+        .usage = VMA_MEMORY_USAGE_AUTO,
+    };
+	
+    VmaAllocationInfo imageSourceAllocationInfo{};
+	vkCheckErrors(vmaCreateBuffer(allocator, &imageSourceBufferCreateInfo, &imageSourceAllocationCreateInfo, &imageSourceBuffer, &imageSourceAllocation, &imageSourceAllocationInfo));
+    std::memcpy(imageSourceAllocationInfo.pMappedData, ktxTexture->pData, ktxTexture->dataSize);
+	
+    const VkFenceCreateInfo fenceOneTimeCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+    };
+	VkFence fenceOneTime = VK_NULL_HANDLE;
+	vkCheckErrors(vkCreateFence(device, &fenceOneTimeCreateInfo, nullptr, &fenceOneTime));
+
+	VkCommandBuffer commandBufferOneTime = VK_NULL_HANDLE;
+	const VkCommandBufferAllocateInfo commandBufferOneTimeAllocateInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 
+        .commandPool = commandPool, 
+        .commandBufferCount = 1,
+    };
+
+    vkCheckErrors(vkAllocateCommandBuffers(device, &commandBufferOneTimeAllocateInfo, &commandBufferOneTime));
+
+    const VkCommandBufferBeginInfo commandBufferOneTimeBeginInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+	
+    vkCheckErrors(vkBeginCommandBuffer(commandBufferOneTime, &commandBufferOneTimeBeginInfo));
+	const VkImageMemoryBarrier2 textureImageMemoryBarrier{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+		.srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+		.srcAccessMask = VK_ACCESS_2_NONE,
+		.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+		.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		.image = texture.image,
+		.subresourceRange = { 
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
+            .levelCount = ktxTexture->numLevels, 
+            .layerCount = 1,
+        },
+	};
+		
+    VkDependencyInfo textureDependecyInfo{ 
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
+        .imageMemoryBarrierCount = 1, 
+        .pImageMemoryBarriers = &textureImageMemoryBarrier,
+    };
+	vkCmdPipelineBarrier2(commandBufferOneTime, &textureDependecyInfo);
+
+	std::vector<VkBufferImageCopy> copyRegions{};
+	for (uint32_t j = 0; j < ktxTexture->numLevels; ++j)
+    {
+		ktx_size_t mipOffset{0};
+		KTX_error_code ret = ktxTexture_GetImageOffset(ktxTexture, j, 0, 0, &mipOffset);
+        UNUSED(ret);
+		copyRegions.push_back({
+			.bufferOffset = mipOffset,
+			.imageSubresource{
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
+                .mipLevel = static_cast<uint32_t>(j), 
+                .layerCount = 1,
+            },
+			.imageExtent{
+                .width = ktxTexture->baseWidth >> j, 
+                .height = ktxTexture->baseHeight >> j, 
+                .depth = 1,
+            },
+		});
+	}	
+    
+    vkCmdCopyBufferToImage(commandBufferOneTime, imageSourceBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(copyRegions.size()), copyRegions.data());
+
+    const VkImageMemoryBarrier2 textureImageMemoryBarrierRead{
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+		.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+		.image = texture.image,
+		.subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
+            .levelCount = ktxTexture->numLevels, 
+            .layerCount = 1,
+        },
+	};
+		
+    textureDependecyInfo.pImageMemoryBarriers = &textureImageMemoryBarrierRead;
+	vkCmdPipelineBarrier2(commandBufferOneTime, &textureDependecyInfo);
+	vkCheckErrors(vkEndCommandBuffer(commandBufferOneTime));
+
+    const VkCommandBufferSubmitInfo commandBufferOneTimeSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 
+        .commandBuffer = commandBufferOneTime,
+    };
+	
+    const VkSubmitInfo2 oneTimeSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 
+        .commandBufferInfoCount = 1, 
+        .pCommandBufferInfos = &commandBufferOneTimeSubmitInfo,
+    };
+	
+    vkCheckErrors(vkQueueSubmit2(queue, 1, &oneTimeSubmitInfo, fenceOneTime));
+	vkCheckErrors(vkWaitForFences(device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX));
+
+    vkDestroyFence(device, fenceOneTime, nullptr);
+    vmaDestroyBuffer(allocator, imageSourceBuffer, imageSourceAllocation);
+
+    // Sampler
+	const VkSamplerCreateInfo samplerCreateInfo{
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+		.anisotropyEnable = VK_TRUE,
+		.maxAnisotropy = 8.0f,
+		.maxLod = static_cast<float>(ktxTexture->numLevels),
+	};
+		
+    vkCheckErrors(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
+	ktxTexture_Destroy(ktxTexture);
+    
+    const VkDescriptorImageInfo textureDescriptor{
+        .sampler = texture.sampler, 
+        .imageView = texture.view, 
+        .imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+    };
+
+    // Descriptor (indexing)
+	const VkDescriptorBindingFlags descriptorBindingFlags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+	const VkDescriptorSetLayoutBindingFlagsCreateInfo descriptorSetLayoutBindingFlagsCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, 
+        .bindingCount = 1, 
+        .pBindingFlags = &descriptorBindingFlags,
+    };
+	const VkDescriptorSetLayoutBinding descriptorSetLayoutBinding{
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
+        .descriptorCount = 1, 
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+    };
+	const VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 
+        .pNext = &descriptorSetLayoutBindingFlagsCreateInfo, 
+        .bindingCount = 1, 
+        .pBindings = &descriptorSetLayoutBinding,
+    };
+	vkCheckErrors(vkCreateDescriptorSetLayout(device, &descriptorSetLayoutCreateInfo, nullptr, &descriptorSetLayout));
+	
+    const VkDescriptorPoolSize descriptorPoolSize{
+        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
+        .descriptorCount = 1,
+    };
+    const VkDescriptorPoolCreateInfo descriptorPoolCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 
+        .maxSets = 1, 
+        .poolSizeCount = 1, 
+        .pPoolSizes = &descriptorPoolSize,
+    };
+
+	vkCheckErrors(vkCreateDescriptorPool(device, &descriptorPoolCreateInfo, nullptr, &descriptorPool));
+	
+    const uint32_t descriptorCount = 1;
+	const VkDescriptorSetVariableDescriptorCountAllocateInfo descriptorSetVariableDescriptorCountAllocateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT, 
+        .descriptorSetCount = 1, 
+        .pDescriptorCounts = &descriptorCount,
+    };
+
+    const VkDescriptorSetAllocateInfo descriptorSetAllocateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 
+        .pNext = &descriptorSetVariableDescriptorCountAllocateInfo, 
+        .descriptorPool = descriptorPool, 
+        .descriptorSetCount = 1, 
+        .pSetLayouts = &descriptorSetLayout,
+    };
+	vkCheckErrors(vkAllocateDescriptorSets(device, &descriptorSetAllocateInfo, &descriptorSet));
+	
+    const VkWriteDescriptorSet writeDescriptorSet{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 
+        .dstSet = descriptorSet, 
+        .dstBinding = 0, 
+        .descriptorCount = 1, 
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
+        .pImageInfo = &textureDescriptor,
+    };
+	vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
+
     // -------------------------------------------------- SHADER DATA BUFFERS -------------------------------------------------- // 
     
     for (uint32_t i = 0; i < maxFrameCountInFlight; ++i)
@@ -1175,66 +1511,9 @@ int main()
         shaderDataBuffers[i].deviceAddress = vkGetBufferDeviceAddress(device, &shaderBufferDeviceAddressInfo);
     }
 
-    // -------------------------------------------------- RENDERER -> COMMAND POOL CREATION -------------------------------------------------- // 
-    
-    const VkCommandPoolCreateInfo commandPoolCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = queueFamilyIndex,
-    };
-
-    if (vkCheckErrors(vkCreateCommandPool(device, &commandPoolCreateInfo, nullptr, &commandPool)) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to create command pool");
-        return -1;
-    }
-
-    VkCommandBufferAllocateInfo commandBufferAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = commandPool,
-        .commandBufferCount = maxFrameCountInFlight,
-    };
-
-    if (vkCheckErrors(vkAllocateCommandBuffers(device, &commandBufferAllocateInfo, commandBuffers.data())) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to allocate command buffers");
-        return -1;
-    }
-    Log::Info("VULKAN", "created command pool");
-
-    // -------------------------------------------------- RENDERER -> SYNC OBJECT CREATION -------------------------------------------------- // 
-    
-    const VkSemaphoreCreateInfo imageAcquireSemaphoreCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
-    };
-
-    const VkFenceCreateInfo fenceCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .flags = VK_FENCE_CREATE_SIGNALED_BIT
-    };
-
-    for (uint32_t i = 0; i < maxFrameCountInFlight; ++i)
-    {
-        if (vkCheckErrors(vkCreateFence(device, &fenceCreateInfo, nullptr, &fences[i])) != VK_SUCCESS)
-        {
-            Log::Error("VULKAN", "failed to create fences");
-            return -1;
-        }
-    }
-
-    for (uint32_t i = 0; i < maxFrameCountInFlight; ++i)
-    {
-        if (vkCheckErrors(vkCreateSemaphore(device, &imageAcquireSemaphoreCreateInfo, nullptr, &imageAcquireSemaphores[i])) != VK_SUCCESS)
-        {
-            Log::Error("VULKAN", "failed to create image-acquire sempahores");
-            return -1;
-        }
-    }
-    Log::Info("VULKAN", "created sync objects");
-
     // -------------------------------------------------- SHADER CREATION -------------------------------------------------- // 
 
-    const std::string shaderPath = "shaders/shader.spv";
+    const std::string shaderPath = SHADERS_DIR "/shader.spv";
     const std::vector<char> shaderCode = ReadShaderFile(shaderPath);
     if (shaderCode.empty())
     {
@@ -1280,8 +1559,8 @@ int main()
 
 	const VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo{ 
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 0, // 0
-        .pSetLayouts = nullptr, // descriptorSetLayoutTexture
+        .setLayoutCount = 1, // 0
+        .pSetLayouts = &descriptorSetLayout, // nullptr
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &pushConstantRange,
     };
@@ -1391,8 +1670,8 @@ int main()
 
     while (!glfwWindowShouldClose(window))
     {   
-        // Input Handling and Frame Counting
-
+        // -------------------------------------------------- INPUT HANDLING -------------------------------------------------- // 
+        
         glfwPollEvents();
 
         const double currentTime = glfwGetTime();
@@ -1421,24 +1700,124 @@ int main()
         
         if (cameraDirection != glm::vec3(0.0f, 0.0f, 0.0f))
         {
-            const double cameraSpeed = 3.0;
+            const double cameraSpeed = 4.0;
             cameraDirection = glm::normalize(cameraDirection);
             camera.Translate(static_cast<float>(cameraSpeed * deltaTime) * cameraDirection);
         }
 
-        // TODO: handle camera rotation and zoom
+        // -------------------------------------------------- UPDATE SWAPCHAIN -------------------------------------------------- // 
+		
+        if (updateSwapchain)
+        {
+			updateSwapchain = false;
+			vkCheckErrors(vkDeviceWaitIdle(device));
+			vkCheckErrors(vkGetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, &physicalDeviceSurfaceInfo, &surfaceCapabilities));
 
-        // Update shader data
+            const VkSwapchainCreateInfoKHR newSwapchainCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                .surface = surface,
+                .minImageCount = swapchainMinImageCount,
+                .imageFormat = surfaceFormat.format,
+                .imageColorSpace = surfaceFormat.colorSpace,
+                .imageExtent = {
+                    .width = windowWidth,
+                    .height = windowHeight,
+                },
+                .imageArrayLayers = 1,
+                .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .preTransform = surfaceCapabilities.surfaceCapabilities.currentTransform,
+                .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                .presentMode = presentMode,
+                .clipped = VK_TRUE,
+                .oldSwapchain = swapchain,
+            };
+			
+            vkCheckErrors(vkCreateSwapchainKHR(device, &newSwapchainCreateInfo, nullptr, &swapchain));
 
-		shaderData.modelMatrix = transform.GetModelMatrix();
-        shaderData.viewMatrix = camera.GetViewMatrix();
-        const float aspectRatio = static_cast<float>(windowWidth) / static_cast<float>(windowHeight);
-        shaderData.projectionMatrix = camera.GetProjectionMatrix(aspectRatio);
-        shaderData.normalMatrix = transform.GetNormalMatrix();
-        shaderData.lightPosition = glm::vec3(4.0f, 10.0f, 0.0f); // TODO: Implement Light classes: PointLight, DirectionalLight, SpotLight, etc...
-        std::memcpy(shaderDataBuffers[frameIndex].allocationInfo.pMappedData, &shaderData, sizeof(ShaderData));
+			for (uint32_t i = 0; i < imageCount; ++i)
+            {
+				vkDestroyImageView(device, imageViews[i], nullptr);
+			}
+			vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr));
 
-        // Wait for CPU-GPU Synchronization
+            images.resize(imageCount);
+			vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data()));
+			imageViews.resize(imageCount);
+			for (uint32_t i = 0; i < imageCount; ++i)
+            {
+				VkImageViewCreateInfo temporaryImageViewCreateInfo{
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
+                    .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, 
+                    .format = surfaceFormat.format, 
+                    .subresourceRange = {
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
+                        .levelCount = 1, 
+                        .layerCount = 1,
+                    },
+                };
+				vkCheckErrors(vkCreateImageView(device, &temporaryImageViewCreateInfo, nullptr, &imageViews[i]));
+			}
+			for (VkSemaphore& semaphore : renderCompleteSemaphores) 
+            {
+				vkDestroySemaphore(device, semaphore, nullptr);
+			}
+		
+            renderCompleteSemaphores.resize(imageCount);
+			for (VkSemaphore& semaphore : renderCompleteSemaphores)
+            {
+				vkCheckErrors(vkCreateSemaphore(device, &renderCompleteSemaphoreCreateInfo, nullptr, &semaphore));
+			}
+			
+            vkDestroySwapchainKHR(device, newSwapchainCreateInfo.oldSwapchain, nullptr);
+
+			vmaDestroyImage(allocator, depthImage, depthImageAllocation);
+			vkDestroyImageView(device, depthImageView, nullptr);
+
+            const VkImageCreateInfo temporaryDepthImageCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = depthFormat,
+                .extent = {
+                    .width = windowWidth,
+                    .height = windowHeight,
+                    .depth = 1,
+                },
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+
+            const VmaAllocationCreateInfo temporaryDepthImageAllocationCreateInfo{
+                .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
+                .usage = VMA_MEMORY_USAGE_AUTO,
+            };
+
+            if (vkCheckErrors(vmaCreateImage(allocator, &temporaryDepthImageCreateInfo, 
+                &temporaryDepthImageAllocationCreateInfo, &depthImage, &depthImageAllocation, &depthImageAllocationInfo)) != VK_SUCCESS)
+            {
+                Log::Error("VULKAN", "failed to create depth image");
+                return -1;
+            }
+
+			const VkImageViewCreateInfo temporaryDepthImageViewCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
+                .image = depthImage, 
+                .viewType = VK_IMAGE_VIEW_TYPE_2D, 
+                .format = depthFormat, 
+                .subresourceRange = {
+                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, 
+                    .levelCount = 1, 
+                    .layerCount = 1,
+                },
+            };
+			vkCheckErrors(vkCreateImageView(device, &temporaryDepthImageViewCreateInfo, nullptr, &depthImageView));
+		}
+
+        // -------------------------------------------------- WAIT FOR CPU-GPU SYNCHRONISATION -------------------------------------------------- // 
 
         if (vkCheckErrors(vkWaitForFences(device, 1, &fences[frameIndex], true, UINT64_MAX)) != VK_SUCCESS)
         {
@@ -1452,7 +1831,7 @@ int main()
             return -1;
         }
 
-        // Acquire swapchain image
+        // -------------------------------------------------- ACQUIRE NEXT IMAGE FROM SWAPCHAIN -------------------------------------------------- // 
 
 		VkResult result = vkCheckErrors(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, imageAcquireSemaphores[frameIndex], VK_NULL_HANDLE, &imageIndex));
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
@@ -1465,7 +1844,17 @@ int main()
             return -1;
         }
 
-        // Reset, start, and record command buffer
+        // -------------------------------------------------- UPDATE SHADER DATA -------------------------------------------------- // 
+
+		shaderData.modelMatrix = transform.GetModelMatrix();
+        shaderData.viewMatrix = camera.GetViewMatrix();
+        const float aspectRatio = static_cast<float>(windowWidth) / static_cast<float>(windowHeight);
+        shaderData.projectionMatrix = camera.GetProjectionMatrix(aspectRatio);
+        shaderData.normalMatrix = transform.GetNormalMatrix();
+        shaderData.lightPosition = glm::vec3(4.0f, 10.0f, 0.0f); // TODO: Implement Light classes: PointLight, DirectionalLight, SpotLight, etc...
+        std::memcpy(shaderDataBuffers[frameIndex].allocationInfo.pMappedData, &shaderData, sizeof(ShaderData));
+
+        // -------------------------------------------------- RECORD COMMAND BUFFER -------------------------------------------------- // 
 
 		VkCommandBuffer commandBuffer = commandBuffers[frameIndex];
 		vkCheckErrors(vkResetCommandBuffer(commandBuffer, 0));
@@ -1516,7 +1905,7 @@ int main()
         };
         vkCmdPipelineBarrier2(commandBuffer, &barrierDependencyInfo);
 
-		const VkRenderingAttachmentInfo colorAttachmentInfo{
+		const VkRenderingAttachmentInfo colourAttachmentInfo{
 			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
 			.imageView = imageViews[imageIndex],
 			.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
@@ -1533,7 +1922,10 @@ int main()
 			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
 			.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 			.clearValue = {
-                .depthStencil = {1.0f,  0},
+                .depthStencil = {
+                    .depth = 1.0f,
+                    .stencil = 0,
+                },
             },
 		};
 
@@ -1547,7 +1939,7 @@ int main()
             },
 			.layerCount = 1,
 			.colorAttachmentCount = 1,
-			.pColorAttachments = &colorAttachmentInfo,
+			.pColorAttachments = &colourAttachmentInfo,
 			.pDepthAttachment = &depthAttachmentInfo,
 		};
 		vkCmdBeginRendering(commandBuffer, &renderingInfo);
@@ -1569,10 +1961,11 @@ int main()
 		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 		vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-        // The code renders the mesh
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
 
-        const VkDeviceSize vertexOffset[] = { 0 };
-		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &meshBuffer, &vertexOffset[0]);
+        // The code that renders the mesh
+        const VkDeviceSize vertexOffset = 0;
+		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &meshBuffer, &vertexOffset);
 		vkCmdBindIndexBuffer(commandBuffer, meshBuffer, vertexSize, VK_INDEX_TYPE_UINT32);
    		vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VkDeviceAddress), &shaderDataBuffers[frameIndex].deviceAddress);
 		vkCmdDrawIndexed(commandBuffer, meshIndexCount, 1, 0, 0, 0);
@@ -1602,7 +1995,7 @@ int main()
 		vkCmdPipelineBarrier2(commandBuffer, &barrierPresentDependencyInfo);
 		vkCheckErrors(vkEndCommandBuffer(commandBuffer));
 
-        // Submit the queue
+        // -------------------------------------------------- SUBMIT QUEUE -------------------------------------------------- // 
 
 		const VkSemaphoreSubmitInfo waitSemaphoreInfo{
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, 
@@ -1640,7 +2033,7 @@ int main()
 			.pImageIndices = &imageIndex
 		};
 		
-        // Present queue
+        // -------------------------------------------------- PRESENT QUEUE -------------------------------------------------- // 
 
         result = vkCheckErrors(vkQueuePresentKHR(queue, &presentInfo));
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
@@ -1652,103 +2045,6 @@ int main()
             Log::Error("VULKAN", "failed to queue present");
             return -1;
         }
-
-        // Update the swapchain after resizing the window
-        // Note: The user inputs must be handled before this code block.
-
-		if (updateSwapchain)
-        {
-			updateSwapchain = false;
-			vkCheckErrors(vkDeviceWaitIdle(device));
-			vkCheckErrors(vkGetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, &physicalDeviceSurfaceInfo, &surfaceCapabilities));
-			swapchainCreateInfo.oldSwapchain = swapchain;
-			swapchainCreateInfo.imageExtent = { 
-                .width = windowWidth, 
-                .height = windowHeight,
-            };
-			vkCheckErrors(vkCreateSwapchainKHR(device, &swapchainCreateInfo, nullptr, &swapchain));
-
-			for (uint32_t i = 0; i < imageCount; ++i)
-            {
-				vkDestroyImageView(device, imageViews[i], nullptr);
-			}
-			vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr));
-
-            images.resize(imageCount);
-			vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data()));
-			imageViews.resize(imageCount);
-			for (uint32_t i = 0; i < imageCount; ++i)
-            {
-				VkImageViewCreateInfo temporaryImageViewCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-                    .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, 
-                    .format = surfaceFormat.format, 
-                    .subresourceRange = {
-                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                        .levelCount = 1, 
-                        .layerCount = 1,
-                    },
-                };
-				vkCheckErrors(vkCreateImageView(device, &temporaryImageViewCreateInfo, nullptr, &imageViews[i]));
-			}
-			for (VkSemaphore& semaphore : renderCompleteSemaphores) 
-            {
-				vkDestroySemaphore(device, semaphore, nullptr);
-			}
-		
-            renderCompleteSemaphores.resize(imageCount);
-			for (VkSemaphore& semaphore : renderCompleteSemaphores)
-            {
-				vkCheckErrors(vkCreateSemaphore(device, &renderCompleteSemaphoreCreateInfo, nullptr, &semaphore));
-			}
-			
-            vkDestroySwapchainKHR(device, swapchainCreateInfo.oldSwapchain, nullptr);
-
-			vmaDestroyImage(allocator, depthImage, depthImageAllocation);
-			vkDestroyImageView(device, depthImageView, nullptr);
-
-            const VkImageCreateInfo temporaryDepthImageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                .imageType = VK_IMAGE_TYPE_2D,
-                .format = depthFormat,
-                .extent = {
-                    .width = windowWidth,
-                    .height = windowHeight,
-                    .depth = 1,
-                },
-                .mipLevels = 1,
-                .arrayLayers = 1,
-                .samples = VK_SAMPLE_COUNT_1_BIT,
-                .tiling = VK_IMAGE_TILING_OPTIMAL,
-                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            };
-
-            const VmaAllocationCreateInfo temporaryDepthImageAllocationCreateInfo{
-                .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-                .usage = VMA_MEMORY_USAGE_AUTO,
-            };
-
-            if (vkCheckErrors(vmaCreateImage(allocator, &temporaryDepthImageCreateInfo, 
-                &temporaryDepthImageAllocationCreateInfo, &depthImage, &depthImageAllocation, &depthImageAllocationInfo)) != VK_SUCCESS)
-            {
-                Log::Error("VULKAN", "failed to create depth image");
-                return -1;
-            }
-
-			const VkImageViewCreateInfo temporaryDepthImageViewCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-                .image = depthImage, 
-                .viewType = VK_IMAGE_VIEW_TYPE_2D, 
-                .format = depthFormat, 
-                .subresourceRange = {
-                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, 
-                    .levelCount = 1, 
-                    .layerCount = 1,
-                },
-            };
-			vkCheckErrors(vkCreateImageView(device, &temporaryDepthImageViewCreateInfo, nullptr, &depthImageView));
-		}
     }
 
     // -------------------------------------------------- CLEANUP -------------------------------------------------- // 
@@ -1787,6 +2083,15 @@ int main()
     {
         vmaDestroyBuffer(allocator, shaderDataBuffer.buffer, shaderDataBuffer.allocation);
     }
+
+    // Destroy Texture
+	
+    vkDestroyImageView(device, texture.view, nullptr);
+    vkDestroySampler(device, texture.sampler, nullptr);
+	vmaDestroyImage(allocator, texture.image, texture.allocation);
+
+    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+	vkDestroyDescriptorPool(device, descriptorPool, nullptr);
 
     // Destroy Mesh
 

@@ -18,8 +18,19 @@ public:
     glm::mat4 GetProjectionMatrix(float aspectRatio) const noexcept;
 
 private:
-    glm::vec3 m_position = glm::vec3();
-    glm::quat m_rotation = glm::quat();
+    static constexpr float m_minFovWidth = glm::radians(15.0f);
+    static constexpr float m_maxFovWidth = glm::radians(150.0f);
+
+    static constexpr float m_minNear = 0.1f;
+    static constexpr float m_maxNear = 1.0f;
+
+    static constexpr float m_minFar = 10.0f;
+    static constexpr float m_maxFar = 1000.0f;
+
+    glm::vec3 m_position = glm::vec3(0.0f, 0.0f, 0.0f);
+    glm::quat m_rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    glm::vec3 m_angles = glm::vec3(0.0f, 0.0f, 0.0f);
+
     float m_fovWidth = 0.0f;
     float m_near = 0.0f;
     float m_far = 0.0f;

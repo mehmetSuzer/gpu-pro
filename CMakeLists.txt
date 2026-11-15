@@ -21,15 +21,76 @@ find_package(Ktx REQUIRED)
 find_program(SLANGC_EXECUTABLE slangc REQUIRED)
 
 add_executable(${PROJECT_NAME}
-    engine/tiny_obj_loader.h
-    engine/transform.hpp
     engine/camera.hpp
     engine/camera.cpp
-    engine/vertex.hpp
     engine/error.hpp
     engine/error.cpp
     engine/log.hpp
+    engine/tiny_obj_loader.h
+    engine/transform.hpp
+    engine/vertex.hpp
     engine/main.cpp
+)
+
+target_link_libraries(${PROJECT_NAME}
+    PRIVATE glfw
+    PRIVATE Vulkan::Vulkan
+    PRIVATE glm::glm
+    PRIVATE KTX::ktx
+)
+
+set(SHADERS_SOURCE_DIR ${CMAKE_SOURCE_DIR}/shaders)
+set(SHADERS_BINARY_DIR ${CMAKE_BINARY_DIR}/shaders)
+
+if (EXISTS ${SHADERS_SOURCE_DIR})
+    file(GLOB_RECURSE ABSOLUTE_SLANG_PATHS "${SHADERS_SOURCE_DIR}/*.slang")
+    set(ABSOLUTE_SPIRV_PATHS)
+
+    foreach(ABSOLUTE_SLANG_PATH ${ABSOLUTE_SLANG_PATHS})
+        file(RELATIVE_PATH RELATIVE_SLANG_PATH "${SHADERS_SOURCE_DIR}" "${ABSOLUTE_SLANG_PATH}")
+        string(REPLACE ".slang" ".spv" RELATIVE_SPIRV_PATH "${RELATIVE_SLANG_PATH}")
+        set(ABSOLUTE_SPIRV_PATH ${SHADERS_BINARY_DIR}/${RELATIVE_SPIRV_PATH})
+
+        get_filename_component(ABSOLUTE_SPIRV_SUBDIR ${ABSOLUTE_SPIRV_PATH} DIRECTORY)
+        file(MAKE_DIRECTORY "${ABSOLUTE_SPIRV_SUBDIR}")
+
+        add_custom_command(
+            OUTPUT ${ABSOLUTE_SPIRV_PATH}
+            COMMAND ${SLANGC_EXECUTABLE}
+                ${ABSOLUTE_SLANG_PATH}
+                -target spirv
+                -profile spirv_1_4
+                -o ${ABSOLUTE_SPIRV_PATH}
+                DEPENDS ${ABSOLUTE_SLANG_PATH}
+                COMMENT "Compiling ${RELATIVE_SLANG_PATH} to ${RELATIVE_SPIRV_PATH}"
+            VERBATIM
+        )
+
+        list(APPEND ABSOLUTE_SPIRV_PATHS ${ABSOLUTE_SPIRV_PATH})
+    endforeach()
+
+    add_custom_target(compile_shaders ALL DEPENDS ${ABSOLUTE_SPIRV_PATHS})
+    add_dependencies(${PROJECT_NAME} compile_shaders)
+endif()
+
+set(ASSETS_SOURCE_DIR ${CMAKE_SOURCE_DIR}/assets)
+set(ASSETS_BINARY_DIR ${CMAKE_BINARY_DIR}/assets)
+
+if (EXISTS ${ASSETS_SOURCE_DIR})
+    add_custom_target(copy_assets ALL
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "${ASSETS_BINARY_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${ASSETS_SOURCE_DIR}" "${ASSETS_BINARY_DIR}"
+        COMMENT "Copying assets to build directory"
+        VERBATIM
+    )
+    add_dependencies(${PROJECT_NAME} copy_assets)
+endif()
+
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    GLM_FORCE_RADIANS
+    GLM_FORCE_DEPTH_ZERO_TO_ONE
+    SHADERS_DIR="${SHADERS_BINARY_DIR}"
+    ASSETS_DIR="${ASSETS_BINARY_DIR}"
 )
 
 target_compile_options(${PROJECT_NAME} 
@@ -42,58 +103,13 @@ target_compile_options(${PROJECT_NAME}
         -Wcast-align
         -Wpointer-arith
         -Wno-missing-field-initializers
+        -Wno-unused-function
         # -Wconversion
         # -Wsign-conversion
         # -Werror
 )
 
-target_compile_definitions(${PROJECT_NAME} PRIVATE
-    GLM_FORCE_RADIANS
-    GLM_FORCE_DEPTH_ZERO_TO_ONE
-)
-
 target_link_options(${PROJECT_NAME} 
     PRIVATE $<$<CONFIG:Release>:-flto>
-)
-
-target_link_libraries(${PROJECT_NAME}
-    PRIVATE glfw
-    PRIVATE Vulkan::Vulkan
-    PRIVATE glm::glm
-    PRIVATE KTX::ktx
-)
-
-function(add_slang_shader_target TARGET)
-    set(SHADER_OUTPUT_DIR ${CMAKE_BINARY_DIR}/shaders)
-    file(MAKE_DIRECTORY ${SHADER_OUTPUT_DIR})
-
-    set(OUTPUTS)
-
-    foreach(INPUT_FILE ${ARGN})
-        get_filename_component(INPUT_FILE_NAME ${INPUT_FILE} NAME_WE)
-        set(OUTPUT_FILE ${SHADER_OUTPUT_DIR}/${INPUT_FILE_NAME}.spv)
-
-        add_custom_command(
-            OUTPUT ${OUTPUT_FILE}
-            COMMAND ${SLANGC_EXECUTABLE}
-                ${INPUT_FILE}
-                -target spirv
-                -profile spirv_1_4
-                -o ${OUTPUT_FILE}
-            DEPENDS ${INPUT_FILE}
-            COMMENT "Compiling ${INPUT_FILE} -> ${OUTPUT_FILE}"
-            VERBATIM
-        )
-
-        list(APPEND OUTPUTS ${OUTPUT_FILE})
-    endforeach()
-
-    add_custom_target(${TARGET} ALL DEPENDS ${OUTPUTS})
-endfunction()
-
-add_slang_shader_target(shaders
-    ${CMAKE_SOURCE_DIR}/shaders/shader.slang
-    # ${CMAKE_SOURCE_DIR}/shaders/compute.slang
-    # List shaders here...
 )
 
