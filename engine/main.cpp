@@ -12,10 +12,6 @@
 #include <ktx.h>
 #include <ktxvulkan.h>
 
-// TODO: Obj files are not good enough, using a different file format is a better choice.
-// #define CGLTF_IMPLEMENTATION
-// #include "cgltf.h"
-
 #include "log.hpp"
 #include "error.hpp"
 #include "vertex.hpp"
@@ -1173,7 +1169,7 @@ int main()
     const std::string meshPath = ASSETS_DIR "/suzanne.obj";
 
     Scene scene{};
-    if (!LoadOBJ(meshPath, scene))
+    if (!LoadScene(meshPath, scene))
     {
         return -1;
     }
