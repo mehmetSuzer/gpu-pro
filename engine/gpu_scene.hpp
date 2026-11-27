@@ -5,34 +5,11 @@
 
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
-#include <vma/vk_mem_alloc.h>
 
+#include "buffer.hpp"
+#include "image.hpp"
 #include "model.hpp"
-
-// Vulkan objects needed to upload data to the GPU.
-struct UploadContext
-{
-    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
-    VkDevice device = VK_NULL_HANDLE;
-    VmaAllocator allocator = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;
-    VkCommandPool commandPool = VK_NULL_HANDLE;
-};
-
-struct GpuBuffer
-{
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VmaAllocation allocation = VK_NULL_HANDLE;
-    VkDeviceAddress deviceAddress = 0;
-    VkDeviceSize size = 0;
-};
-
-struct GpuTexture
-{
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation allocation = VK_NULL_HANDLE;
-    VkImageView view = VK_NULL_HANDLE;
-};
+#include "upload_context.hpp"
 
 // Texture slots that always exist, so every material can reference a valid texture.
 constexpr uint32_t whiteTextureIndex = 0;      // used when a material has no colour/metallic-roughness/emissive texture
@@ -58,18 +35,19 @@ static_assert(sizeof(GpuMaterial) == 64);
 
 // GPU copy of a Scene. Vertex and index buffers are usable as vertex/index buffers (rasteriser),
 // storage buffers through their device address (software ray tracing) and acceleration structure
-// build input (hardware ray tracing).
+// build input (hardware ray tracing). Move-only; call DestroyScene before the device is destroyed.
 struct GpuScene
 {
-    GpuBuffer vertexBuffer{};
-    GpuBuffer indexBuffer{};
-    GpuBuffer materialBuffer{};
-    std::vector<GpuTexture> textures{};
+    Buffer vertexBuffer{};
+    Buffer indexBuffer{};
+    Buffer materialBuffer{};
+    std::vector<Image> textures{};
     VkSampler sampler = VK_NULL_HANDLE;
 
     std::vector<Mesh> meshes{};
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
+    uint32_t materialCount = 0;
 };
 
 bool UploadScene(const UploadContext& context, const Scene& scene, GpuScene& gpuSceneOut) noexcept;

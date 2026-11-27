@@ -28,6 +28,12 @@ add_executable(${PROJECT_NAME}
     engine/log.hpp
     engine/model.hpp
     engine/model.cpp
+    engine/upload_context.hpp
+    engine/upload_context.cpp
+    engine/buffer.hpp
+    engine/buffer.cpp
+    engine/image.hpp
+    engine/image.cpp
     engine/gpu_scene.hpp
     engine/gpu_scene.cpp
     engine/stb_image.h

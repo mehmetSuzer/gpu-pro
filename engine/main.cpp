@@ -1245,11 +1245,11 @@ int main(int argc, char** argv)
     }
 
     std::vector<VkDescriptorImageInfo> textureDescriptors{};
-    for (const GpuTexture& gpuTexture : gpuScene.textures)
+    for (const Image& texture : gpuScene.textures)
     {
         textureDescriptors.push_back(VkDescriptorImageInfo{
             .sampler = gpuScene.sampler,
-            .imageView = gpuTexture.view,
+            .imageView = texture.GetView(),
             .imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
         });
     }
@@ -1748,15 +1748,16 @@ int main(int argc, char** argv)
 
         // The code that renders the mesh
         const VkDeviceSize vertexOffset = 0;
-		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &gpuScene.vertexBuffer.buffer, &vertexOffset);
-		vkCmdBindIndexBuffer(commandBuffer, gpuScene.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        const VkBuffer vertexBuffer = gpuScene.vertexBuffer.GetHandle();
+		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &vertexOffset);
+		vkCmdBindIndexBuffer(commandBuffer, gpuScene.indexBuffer.GetHandle(), 0, VK_INDEX_TYPE_UINT32);
 
         // One draw per mesh, each with its own material.
         for (const Mesh& mesh : gpuScene.meshes)
         {
             const PushConstants pushConstants{
                 .shaderData = shaderDataBuffers[frameIndex].deviceAddress,
-                .materials = gpuScene.materialBuffer.deviceAddress,
+                .materials = gpuScene.materialBuffer.GetDeviceAddress(),
                 .materialIndex = mesh.materialIndex,
             };
             vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants), &pushConstants);
