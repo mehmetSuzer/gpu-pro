@@ -9,15 +9,13 @@
 #define VMA_IMPLEMENTATION
 #include <vma/vk_mem_alloc.h>
 
-#include <ktx.h>
-#include <ktxvulkan.h>
-
 #include "log.hpp"
 #include "error.hpp"
 #include "vertex.hpp"
 #include "camera.hpp"
 #include "transform.hpp"
 #include "model.hpp"
+#include "gpu_scene.hpp"
 
 #define UNUSED(x) (void(x))
 
@@ -67,13 +65,9 @@ std::vector<VkSemaphore> renderCompleteSemaphores{};
 uint32_t imageIndex = 0;
 bool updateSwapchain = false;
 
-// ------------------------------------------------------------ MESH --------------------------------------------------------------- //
+// ------------------------------------------------------------ SCENE --------------------------------------------------------------- //
 
-VkBuffer meshBuffer = VK_NULL_HANDLE;
-VmaAllocation meshAllocation = nullptr;
-VmaAllocationInfo meshAllocationInfo{};
-uint32_t meshVertexCount = 0;
-uint32_t meshIndexCount = 0;
+GpuScene gpuScene{};
 
 // ------------------------------------------------------------ TRANSFORM --------------------------------------------------------------- //
 
@@ -117,6 +111,14 @@ struct ShaderDataBuffer
 };
 std::array<ShaderDataBuffer, maxFrameCountInFlight> shaderDataBuffers;
 
+// Must match `PushConstants` in the shader code.
+struct PushConstants
+{
+    VkDeviceAddress shaderData; // ShaderData of the current frame
+    VkDeviceAddress materials;  // array of GpuMaterial
+    uint32_t materialIndex;     // material of the mesh being drawn
+};
+
 // ------------------------------------------------------------ SHADER --------------------------------------------------------------- //
 
 VkShaderModule shaderModule = VK_NULL_HANDLE;
@@ -126,16 +128,7 @@ VkShaderModule shaderModule = VK_NULL_HANDLE;
 VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 VkPipeline pipeline = VK_NULL_HANDLE;
 
-// ------------------------------------------------------------ TEXTURE --------------------------------------------------------------- //
-
-struct Texture
-{
-	VmaAllocation allocation = VK_NULL_HANDLE;
-	VkImage image = VK_NULL_HANDLE;
-	VkImageView view = VK_NULL_HANDLE;
-	VkSampler sampler = VK_NULL_HANDLE;
-};
-Texture texture;
+// ------------------------------------------------------------ TEXTURE DESCRIPTORS --------------------------------------------------------------- //
 
 VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
 VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
@@ -533,7 +526,7 @@ static std::vector<char> ReadShaderFile(const std::string& path) noexcept
     return shaderCode;
 }
 
-int main()
+int main(int argc, char** argv)
 {
     // -------------------------------------------------- PLATFORM INITIALISATION -------------------------------------------------- // 
 
@@ -1164,290 +1157,113 @@ int main()
     }
     Log::Info("VULKAN", "created sync objects");
 
-    // -------------------------------------------------- MESH LOADING -------------------------------------------------- // 
+    // -------------------------------------------------- SCENE LOADING -------------------------------------------------- // 
 
-    const std::string meshPath = ASSETS_DIR "/suzanne.obj";
+    // The scene file can be given on the command line: ./gpu-pro path/to/scene.gltf
+    const std::string scenePath = (argc > 1) ? argv[1] : ASSETS_DIR "/suzanne.obj";
 
     Scene scene{};
-    if (!LoadScene(meshPath, scene))
+    if (!LoadScene(scenePath, scene))
     {
         return -1;
     }
 
-    const std::vector<Vertex>& vertices = scene.vertices;
-    const std::vector<uint32_t>& indices = scene.indices;
-
-    const VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
-    const VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
-    
-    const VkBufferCreateInfo meshBufferCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = vertexSize + indexSize,
-        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+    const UploadContext uploadContext{
+        .physicalDevice = physicalDevice,
+        .device = device,
+        .allocator = allocator,
+        .queue = queue,
+        .commandPool = commandPool,
     };
 
-    const VmaAllocationCreateInfo meshAllocationCreateInfo{
-        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT       |
-                 VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT |
-                 VMA_ALLOCATION_CREATE_MAPPED_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-
-    if (vkCheckErrors(vmaCreateBuffer(allocator, &meshBufferCreateInfo, &meshAllocationCreateInfo, &meshBuffer, &meshAllocation, &meshAllocationInfo)) != VK_SUCCESS)
+    if (!UploadScene(uploadContext, scene, gpuScene))
     {
-        Log::Error("VULKAN", "failed to create mesh buffer");
         return -1;
     }
 
-    std::memcpy(meshAllocationInfo.pMappedData, vertices.data(), vertexSize);
-    std::memcpy(static_cast<char*>(meshAllocationInfo.pMappedData) + vertexSize, indices.data(), indexSize);
+    // -------------------------------------------------- TEXTURE DESCRIPTORS -------------------------------------------------- // 
 
-    meshVertexCount = static_cast<uint32_t>(vertices.size());
-    meshIndexCount = static_cast<uint32_t>(indices.size());
+    // All textures of the scene are bound as one variable-sized array (descriptor indexing); materials refer to them by index.
+    const uint32_t textureCount = static_cast<uint32_t>(gpuScene.textures.size());
 
-    Log::Info("VULKAN", "created mesh");
-
-    // -------------------------------------------------- TEXTURE LOADING -------------------------------------------------- // 
-
-	ktxTexture* ktxTexture = nullptr;
-	const std::string filename = ASSETS_DIR "/suzanne0.ktx";
-	ktxTexture_CreateFromNamedFile(filename.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &ktxTexture);
-	
-    const VkImageCreateInfo textureImageCreateInfo{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.imageType = VK_IMAGE_TYPE_2D,
-		.format = ktxTexture_GetVkFormat(ktxTexture),
-		.extent = {.width = ktxTexture->baseWidth, .height = ktxTexture->baseHeight, .depth = 1 },
-		.mipLevels = ktxTexture->numLevels,
-		.arrayLayers = 1,
-		.samples = VK_SAMPLE_COUNT_1_BIT,
-		.tiling = VK_IMAGE_TILING_OPTIMAL,
-		.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
-		
-    const VmaAllocationCreateInfo textureAllocationCreateInfo{
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-		
-    vkCheckErrors(vmaCreateImage(allocator, &textureImageCreateInfo, &textureAllocationCreateInfo, &texture.image, &texture.allocation, nullptr));
-	
-    const VkImageViewCreateInfo textureImageViewCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-        .image = texture.image, 
-        .viewType = VK_IMAGE_VIEW_TYPE_2D, 
-        .format = textureImageCreateInfo.format, 
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-            .levelCount = ktxTexture->numLevels, 
-            .layerCount = 1,
-        },
-    };
-	
-    vkCheckErrors(vkCreateImageView(device, &textureImageViewCreateInfo, nullptr, &texture.view));
-	
-    // Upload	
-    VkBuffer imageSourceBuffer{};
-	VmaAllocation imageSourceAllocation{};
-	
-    const VkBufferCreateInfo imageSourceBufferCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 
-        .size = (uint32_t)ktxTexture->dataSize, 
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    };
-	
-    const VmaAllocationCreateInfo imageSourceAllocationCreateInfo{
-        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | 
-                 VMA_ALLOCATION_CREATE_MAPPED_BIT, 
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-	
-    VmaAllocationInfo imageSourceAllocationInfo{};
-	vkCheckErrors(vmaCreateBuffer(allocator, &imageSourceBufferCreateInfo, &imageSourceAllocationCreateInfo, &imageSourceBuffer, &imageSourceAllocation, &imageSourceAllocationInfo));
-    std::memcpy(imageSourceAllocationInfo.pMappedData, ktxTexture->pData, ktxTexture->dataSize);
-	
-    const VkFenceCreateInfo fenceOneTimeCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-    };
-	VkFence fenceOneTime = VK_NULL_HANDLE;
-	vkCheckErrors(vkCreateFence(device, &fenceOneTimeCreateInfo, nullptr, &fenceOneTime));
-
-	VkCommandBuffer commandBufferOneTime = VK_NULL_HANDLE;
-	const VkCommandBufferAllocateInfo commandBufferOneTimeAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 
-        .commandPool = commandPool, 
-        .commandBufferCount = 1,
-    };
-
-    vkCheckErrors(vkAllocateCommandBuffers(device, &commandBufferOneTimeAllocateInfo, &commandBufferOneTime));
-
-    const VkCommandBufferBeginInfo commandBufferOneTimeBeginInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-	
-    vkCheckErrors(vkBeginCommandBuffer(commandBufferOneTime, &commandBufferOneTimeBeginInfo));
-	const VkImageMemoryBarrier2 textureImageMemoryBarrier{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-		.srcStageMask = VK_PIPELINE_STAGE_2_NONE,
-		.srcAccessMask = VK_ACCESS_2_NONE,
-		.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-		.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.image = texture.image,
-		.subresourceRange = { 
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-            .levelCount = ktxTexture->numLevels, 
-            .layerCount = 1,
-        },
-	};
-		
-    VkDependencyInfo textureDependecyInfo{ 
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
-        .imageMemoryBarrierCount = 1, 
-        .pImageMemoryBarriers = &textureImageMemoryBarrier,
-    };
-	vkCmdPipelineBarrier2(commandBufferOneTime, &textureDependecyInfo);
-
-	std::vector<VkBufferImageCopy> copyRegions{};
-	for (uint32_t j = 0; j < ktxTexture->numLevels; ++j)
-    {
-		ktx_size_t mipOffset{0};
-		KTX_error_code ret = ktxTexture_GetImageOffset(ktxTexture, j, 0, 0, &mipOffset);
-        UNUSED(ret);
-		copyRegions.push_back({
-			.bufferOffset = mipOffset,
-			.imageSubresource{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                .mipLevel = static_cast<uint32_t>(j), 
-                .layerCount = 1,
-            },
-			.imageExtent{
-                .width = ktxTexture->baseWidth >> j, 
-                .height = ktxTexture->baseHeight >> j, 
-                .depth = 1,
-            },
-		});
-	}	
-    
-    vkCmdCopyBufferToImage(commandBufferOneTime, imageSourceBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(copyRegions.size()), copyRegions.data());
-
-    const VkImageMemoryBarrier2 textureImageMemoryBarrierRead{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-		.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-		.image = texture.image,
-		.subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-            .levelCount = ktxTexture->numLevels, 
-            .layerCount = 1,
-        },
-	};
-		
-    textureDependecyInfo.pImageMemoryBarriers = &textureImageMemoryBarrierRead;
-	vkCmdPipelineBarrier2(commandBufferOneTime, &textureDependecyInfo);
-	vkCheckErrors(vkEndCommandBuffer(commandBufferOneTime));
-
-    const VkCommandBufferSubmitInfo commandBufferOneTimeSubmitInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 
-        .commandBuffer = commandBufferOneTime,
-    };
-	
-    const VkSubmitInfo2 oneTimeSubmitInfo{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 
-        .commandBufferInfoCount = 1, 
-        .pCommandBufferInfos = &commandBufferOneTimeSubmitInfo,
-    };
-	
-    vkCheckErrors(vkQueueSubmit2(queue, 1, &oneTimeSubmitInfo, fenceOneTime));
-	vkCheckErrors(vkWaitForFences(device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX));
-
-    vkDestroyFence(device, fenceOneTime, nullptr);
-    vmaDestroyBuffer(allocator, imageSourceBuffer, imageSourceAllocation);
-
-    // Sampler
-	const VkSamplerCreateInfo samplerCreateInfo{
-		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter = VK_FILTER_LINEAR,
-		.minFilter = VK_FILTER_LINEAR,
-		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-		.anisotropyEnable = VK_TRUE,
-		.maxAnisotropy = 8.0f,
-		.maxLod = static_cast<float>(ktxTexture->numLevels),
-	};
-		
-    vkCheckErrors(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
-	ktxTexture_Destroy(ktxTexture);
-    
-    const VkDescriptorImageInfo textureDescriptor{
-        .sampler = texture.sampler, 
-        .imageView = texture.view, 
-        .imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-    };
-
-    // Descriptor (indexing)
-	const VkDescriptorBindingFlags descriptorBindingFlags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-	const VkDescriptorSetLayoutBindingFlagsCreateInfo descriptorSetLayoutBindingFlagsCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, 
-        .bindingCount = 1, 
+    const VkDescriptorBindingFlags descriptorBindingFlags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo descriptorSetLayoutBindingFlagsCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+        .bindingCount = 1,
         .pBindingFlags = &descriptorBindingFlags,
     };
-	const VkDescriptorSetLayoutBinding descriptorSetLayoutBinding{
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
-        .descriptorCount = 1, 
-        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+    const VkDescriptorSetLayoutBinding descriptorSetLayoutBinding{
+        .binding = 0,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = textureCount, // upper bound of the variable-sized array
+        .stageFlags = VK_SHADER_STAGE_ALL, // the rasteriser, compute and ray tracing shaders all sample the scene's textures
     };
-	const VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 
-        .pNext = &descriptorSetLayoutBindingFlagsCreateInfo, 
-        .bindingCount = 1, 
+    const VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .pNext = &descriptorSetLayoutBindingFlagsCreateInfo,
+        .bindingCount = 1,
         .pBindings = &descriptorSetLayoutBinding,
     };
-	vkCheckErrors(vkCreateDescriptorSetLayout(device, &descriptorSetLayoutCreateInfo, nullptr, &descriptorSetLayout));
-	
+    if (vkCheckErrors(vkCreateDescriptorSetLayout(device, &descriptorSetLayoutCreateInfo, nullptr, &descriptorSetLayout)) != VK_SUCCESS)
+    {
+        Log::Error("VULKAN", "failed to create descriptor set layout");
+        return -1;
+    }
+
     const VkDescriptorPoolSize descriptorPoolSize{
-        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
-        .descriptorCount = 1,
+        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = textureCount,
     };
     const VkDescriptorPoolCreateInfo descriptorPoolCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 
-        .maxSets = 1, 
-        .poolSizeCount = 1, 
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1,
+        .poolSizeCount = 1,
         .pPoolSizes = &descriptorPoolSize,
     };
+    if (vkCheckErrors(vkCreateDescriptorPool(device, &descriptorPoolCreateInfo, nullptr, &descriptorPool)) != VK_SUCCESS)
+    {
+        Log::Error("VULKAN", "failed to create descriptor pool");
+        return -1;
+    }
 
-	vkCheckErrors(vkCreateDescriptorPool(device, &descriptorPoolCreateInfo, nullptr, &descriptorPool));
-	
-    const uint32_t descriptorCount = 1;
-	const VkDescriptorSetVariableDescriptorCountAllocateInfo descriptorSetVariableDescriptorCountAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT, 
-        .descriptorSetCount = 1, 
-        .pDescriptorCounts = &descriptorCount,
+    const VkDescriptorSetVariableDescriptorCountAllocateInfo descriptorSetVariableDescriptorCountAllocateInfo{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+        .descriptorSetCount = 1,
+        .pDescriptorCounts = &textureCount,
     };
-
     const VkDescriptorSetAllocateInfo descriptorSetAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 
-        .pNext = &descriptorSetVariableDescriptorCountAllocateInfo, 
-        .descriptorPool = descriptorPool, 
-        .descriptorSetCount = 1, 
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .pNext = &descriptorSetVariableDescriptorCountAllocateInfo,
+        .descriptorPool = descriptorPool,
+        .descriptorSetCount = 1,
         .pSetLayouts = &descriptorSetLayout,
     };
-	vkCheckErrors(vkAllocateDescriptorSets(device, &descriptorSetAllocateInfo, &descriptorSet));
-	
+    if (vkCheckErrors(vkAllocateDescriptorSets(device, &descriptorSetAllocateInfo, &descriptorSet)) != VK_SUCCESS)
+    {
+        Log::Error("VULKAN", "failed to allocate descriptor set");
+        return -1;
+    }
+
+    std::vector<VkDescriptorImageInfo> textureDescriptors{};
+    for (const GpuTexture& gpuTexture : gpuScene.textures)
+    {
+        textureDescriptors.push_back(VkDescriptorImageInfo{
+            .sampler = gpuScene.sampler,
+            .imageView = gpuTexture.view,
+            .imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+        });
+    }
+
     const VkWriteDescriptorSet writeDescriptorSet{
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 
-        .dstSet = descriptorSet, 
-        .dstBinding = 0, 
-        .descriptorCount = 1, 
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
-        .pImageInfo = &textureDescriptor,
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = descriptorSet,
+        .dstBinding = 0,
+        .descriptorCount = textureCount,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = textureDescriptors.data(),
     };
-	vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
+    vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
+    Log::Info("VULKAN", "created texture descriptors");
 
     // -------------------------------------------------- SHADER DATA BUFFERS -------------------------------------------------- // 
     
@@ -1520,8 +1336,8 @@ int main()
     // -------------------------------------------------- GRAPHICS PIPELINE CREATION -------------------------------------------------- // 
    
     const VkPushConstantRange pushConstantRange{
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
-        .size = sizeof(VkDeviceAddress),
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        .size = sizeof(PushConstants),
     };
 
 	const VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo{ 
@@ -1932,10 +1748,20 @@ int main()
 
         // The code that renders the mesh
         const VkDeviceSize vertexOffset = 0;
-		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &meshBuffer, &vertexOffset);
-		vkCmdBindIndexBuffer(commandBuffer, meshBuffer, vertexSize, VK_INDEX_TYPE_UINT32);
-   		vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VkDeviceAddress), &shaderDataBuffers[frameIndex].deviceAddress);
-		vkCmdDrawIndexed(commandBuffer, meshIndexCount, 1, 0, 0, 0);
+		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &gpuScene.vertexBuffer.buffer, &vertexOffset);
+		vkCmdBindIndexBuffer(commandBuffer, gpuScene.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+        // One draw per mesh, each with its own material.
+        for (const Mesh& mesh : gpuScene.meshes)
+        {
+            const PushConstants pushConstants{
+                .shaderData = shaderDataBuffers[frameIndex].deviceAddress,
+                .materials = gpuScene.materialBuffer.deviceAddress,
+                .materialIndex = mesh.materialIndex,
+            };
+            vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants), &pushConstants);
+            vkCmdDrawIndexed(commandBuffer, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+        }
 		vkCmdEndRendering(commandBuffer);
 
 		const VkImageMemoryBarrier2 barrierPresent{
@@ -2051,18 +1877,14 @@ int main()
         vmaDestroyBuffer(allocator, shaderDataBuffer.buffer, shaderDataBuffer.allocation);
     }
 
-    // Destroy Texture
-	
-    vkDestroyImageView(device, texture.view, nullptr);
-    vkDestroySampler(device, texture.sampler, nullptr);
-	vmaDestroyImage(allocator, texture.image, texture.allocation);
+    // Destroy Texture Descriptors
 
     vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
-	vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+    vkDestroyDescriptorPool(device, descriptorPool, nullptr);
 
-    // Destroy Mesh
+    // Destroy Scene
 
-    vmaDestroyBuffer(allocator, meshBuffer, meshAllocation);
+    DestroyScene(uploadContext, gpuScene);
 
     // Destroy Swapchain
 

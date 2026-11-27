@@ -28,6 +28,9 @@ add_executable(${PROJECT_NAME}
     engine/log.hpp
     engine/model.hpp
     engine/model.cpp
+    engine/gpu_scene.hpp
+    engine/gpu_scene.cpp
+    engine/stb_image.h
     engine/tiny_obj_loader.h
     engine/transform.hpp
     engine/vertex.hpp
