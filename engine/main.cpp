@@ -12,9 +12,6 @@
 #include <ktx.h>
 #include <ktxvulkan.h>
 
-#define TINYOBJLOADER_IMPLEMENTATION
-#include "tiny_obj_loader.h"
-
 // TODO: Obj files are not good enough, using a different file format is a better choice.
 // #define CGLTF_IMPLEMENTATION
 // #include "cgltf.h"
@@ -24,6 +21,7 @@
 #include "vertex.hpp"
 #include "camera.hpp"
 #include "transform.hpp"
+#include "model.hpp"
 
 #define UNUSED(x) (void(x))
 
@@ -1174,41 +1172,14 @@ int main()
 
     const std::string meshPath = ASSETS_DIR "/suzanne.obj";
 
-    tinyobj::attrib_t meshAttributes;
-    std::vector<tinyobj::shape_t> meshShapes;
-    std::vector<tinyobj::material_t> meshMaterials;
-    if (!tinyobj::LoadObj(&meshAttributes, &meshShapes, &meshMaterials, nullptr, nullptr, meshPath.c_str()))
+    Scene scene{};
+    if (!LoadOBJ(meshPath, scene))
     {
-        Log::Error("TINYOBJ", "failed to load {}", meshPath);
         return -1;
     }
 
-    std::vector<Vertex> vertices{};
-    std::vector<uint32_t> indices{};
-
-    for (tinyobj::index_t& index : meshShapes[0].mesh.indices)
-    {
-        Vertex vertex{
-            .position = {
-                meshAttributes.vertices[index.vertex_index * 3 + 0], 
-                meshAttributes.vertices[index.vertex_index * 3 + 1], 
-                meshAttributes.vertices[index.vertex_index * 3 + 2],
-            },
-            .normal = {
-                meshAttributes.normals[index.normal_index * 3 + 0],
-                meshAttributes.normals[index.normal_index * 3 + 1], 
-                meshAttributes.normals[index.normal_index * 3 + 2],
-            },
-            .tangent = { 1.0f, 0.0f, 0.0f }, // TODO: tangent vectors are needed for high visual quality
-            .colour = { 0.0f, 0.0f, 0.0f }, // TODO: maybe unnecessary
-            .texCoord = {
-                      meshAttributes.texcoords[index.texcoord_index * 2 + 0], 
-                1.0 - meshAttributes.texcoords[index.texcoord_index * 2 + 1],
-            },
-        };
-        vertices.push_back(vertex);
-        indices.push_back(indices.size());
-    }
+    const std::vector<Vertex>& vertices = scene.vertices;
+    const std::vector<uint32_t>& indices = scene.indices;
 
     const VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
     const VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();

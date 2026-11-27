@@ -26,6 +26,8 @@ add_executable(${PROJECT_NAME}
     engine/error.hpp
     engine/error.cpp
     engine/log.hpp
+    engine/model.hpp
+    engine/model.cpp
     engine/tiny_obj_loader.h
     engine/transform.hpp
     engine/vertex.hpp
