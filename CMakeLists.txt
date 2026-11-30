@@ -36,6 +36,8 @@ add_executable(${PROJECT_NAME}
     engine/image.cpp
     engine/gpu_scene.hpp
     engine/gpu_scene.cpp
+    engine/software_rt.hpp
+    engine/software_rt.cpp
     engine/stb_image.h
     engine/tiny_obj_loader.h
     engine/transform.hpp

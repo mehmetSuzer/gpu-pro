@@ -16,6 +16,7 @@
 #include "transform.hpp"
 #include "model.hpp"
 #include "gpu_scene.hpp"
+#include "software_rt.hpp"
 
 #define UNUSED(x) (void(x))
 
@@ -138,6 +139,11 @@ VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 
 Camera camera(glm::vec3(0.0f, 0.0f, 6.0f), glm::identity<glm::quat>(), glm::radians(45.0f), 0.1f, 100.0f);
 
+// ------------------------------------------------------------ RENDERING BACKEND --------------------------------------------------------------- //
+
+SoftwareRT softwareRT{};
+bool useSoftwareRT = false; // toggled with the R key
+
 // ------------------------------------------------------------ GLFW CALLBACKS --------------------------------------------------------------- //
 
 static void MonitorCallback(GLFWmonitor* monitor, int event) noexcept
@@ -177,6 +183,28 @@ static void FramebufferSizeCallback(GLFWwindow* w, int width, int height) noexce
     windowWidth = static_cast<uint32_t>(width);
     windowHeight = static_cast<uint32_t>(height);
     updateSwapchain = true;
+}
+
+void KeyCallback(GLFWwindow* w, int key, int scancode, int action, int mods) noexcept
+{
+    UNUSED(w);
+    UNUSED(scancode);
+    UNUSED(mods);
+
+    // A key callback (rather than polling) fires once per press, so holding R does not flip the mode every frame.
+    if (key == GLFW_KEY_R && action == GLFW_PRESS)
+    {
+        // Without a BVH, large scenes are not traced (see maxBruteForceTriangleCount); staying on the rasteriser
+        // with a message is clearer than switching to an empty image.
+        if (!useSoftwareRT && softwareRT.triangleCount == 0)
+        {
+            Log::Warning("RENDER", "software ray tracing is unavailable for this scene: too many triangles to trace without a BVH");
+            return;
+        }
+
+        useSoftwareRT = !useSoftwareRT;
+        Log::Info("RENDER", "switched to {}", useSoftwareRT ? "software ray tracing" : "rasterisation");
+    }
 }
 
 void ScrollCallback(GLFWwindow* w, double xOffset, double yOffset) noexcept
@@ -594,6 +622,7 @@ int main(int argc, char** argv)
     glfwSetCursorPos(window, static_cast<double>(windowWidth)/2.0, static_cast<double>(windowHeight)/2.0);
     glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
     glfwSetFramebufferSizeCallback(window, FramebufferSizeCallback);
+    glfwSetKeyCallback(window, KeyCallback);
     glfwSetScrollCallback(window, ScrollCallback);
     glfwSetCursorPosCallback(window, CursorPositionCallback);
     
@@ -954,6 +983,14 @@ int main(int argc, char** argv)
         swapchainMinImageCount = surfaceCapabilities.surfaceCapabilities.maxImageCount;
     }
 
+    // Colour attachment for the rasteriser; transfer destination for the ray tracing backends, which blit their output image.
+    const VkImageUsageFlags swapchainImageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if ((surfaceCapabilities.surfaceCapabilities.supportedUsageFlags & swapchainImageUsage) != swapchainImageUsage)
+    {
+        Log::Error("VULKAN", "swapchain images cannot be used as colour attachments and transfer destinations");
+        return -1;
+    }
+
     const VkSwapchainCreateInfoKHR swapchainCreateInfo{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = surface,
@@ -962,7 +999,7 @@ int main(int argc, char** argv)
         .imageColorSpace = surfaceFormat.colorSpace,
         .imageExtent = extent,
         .imageArrayLayers = 1,
-        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageUsage = swapchainImageUsage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = surfaceCapabilities.surfaceCapabilities.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -1443,8 +1480,16 @@ int main(int argc, char** argv)
         return -1;
     }
     Log::Info("VULKAN", "created graphics pipeline");
-    
-    // -------------------------------------------------- MAIN LOOP -------------------------------------------------- // 
+
+    // -------------------------------------------------- SOFTWARE RAY TRACING CREATION -------------------------------------------------- //
+
+    if (!CreateSoftwareRT(uploadContext, VkExtent2D{ .width = windowWidth, .height = windowHeight }, surfaceFormat.format, gpuScene,
+        descriptorSetLayout, descriptorSet, softwareRT))
+    {
+        return -1;
+    }
+
+    // -------------------------------------------------- MAIN LOOP -------------------------------------------------- //
 
     uint64_t frameCounter = 0;
     double frameTimer = 0.0;
@@ -1507,7 +1552,7 @@ int main(int argc, char** argv)
                     .height = windowHeight,
                 },
                 .imageArrayLayers = 1,
-                .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                .imageUsage = swapchainImageUsage,
                 .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
                 .preTransform = surfaceCapabilities.surfaceCapabilities.currentTransform,
                 .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -1598,6 +1643,12 @@ int main(int argc, char** argv)
                 },
             };
 			vkCheckErrors(vkCreateImageView(device, &temporaryDepthImageViewCreateInfo, nullptr, &depthImageView));
+
+            // The device is idle (vkDeviceWaitIdle above), so the software RT output image can be replaced.
+            if (!ResizeSoftwareRT(uploadContext, VkExtent2D{ .width = windowWidth, .height = windowHeight }, softwareRT))
+            {
+                return -1;
+            }
 		}
 
         // -------------------------------------------------- WAIT FOR CPU-GPU SYNCHRONISATION -------------------------------------------------- // 
@@ -1648,145 +1699,158 @@ int main(int argc, char** argv)
         };
         vkCheckErrors(vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo));
 
-		const std::array<VkImageMemoryBarrier2, 2> outputBarriers{
-			VkImageMemoryBarrier2{
-				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-				.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-				.srcAccessMask = 0,
-				.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-				.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-				.image = images[imageIndex],
-				.subresourceRange{
+        if (useSoftwareRT)
+        {
+            const SoftwareRTFrame softwareRTFrame{
+                .modelMatrix = shaderData.modelMatrix,
+                .viewMatrix = shaderData.viewMatrix,
+                .projectionMatrix = shaderData.projectionMatrix,
+                .lightPosition = shaderData.lightPosition,
+            };
+            RecordSoftwareRT(commandBuffer, softwareRT, images[imageIndex], VkExtent2D{ .width = windowWidth, .height = windowHeight }, softwareRTFrame);
+        }
+        else
+        {
+    		const std::array<VkImageMemoryBarrier2, 2> outputBarriers{
+    			VkImageMemoryBarrier2{
+    				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+    				.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    				.srcAccessMask = 0,
+    				.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    				.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    				.newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+    				.image = images[imageIndex],
+    				.subresourceRange{
+                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
+                        .levelCount = 1, 
+                        .layerCount = 1,
+                    },
+    			},
+    			VkImageMemoryBarrier2{
+    				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+    				.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+    				.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+    				.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+    				.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+    				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    				.newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+    				.image = depthImage,
+    				.subresourceRange{
+                        .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 
+                        .levelCount = 1, 
+                        .layerCount = 1,
+                    },
+    			},
+    		};
+		
+            const VkDependencyInfo barrierDependencyInfo{
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
+                .imageMemoryBarrierCount = 2, 
+                .pImageMemoryBarriers = outputBarriers.data(),
+            };
+            vkCmdPipelineBarrier2(commandBuffer, &barrierDependencyInfo);
+
+    		const VkRenderingAttachmentInfo colourAttachmentInfo{
+    			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+    			.imageView = imageViews[imageIndex],
+    			.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+    			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+    			.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    			.clearValue{
+                    .color{ {0.0f, 0.0f, 0.0f, 1.0f} },
+                },
+    		};
+    		const VkRenderingAttachmentInfo depthAttachmentInfo{
+    			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+    			.imageView = depthImageView,
+    			.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+    			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+    			.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+    			.clearValue = {
+                    .depthStencil = {
+                        .depth = 1.0f,
+                        .stencil = 0,
+                    },
+                },
+    		};
+
+    		const VkRenderingInfo renderingInfo{
+    			.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+    			.renderArea{
+                    .extent{
+                        .width = static_cast<uint32_t>(windowWidth), 
+                        .height = static_cast<uint32_t>(windowHeight),
+                    },
+                },
+    			.layerCount = 1,
+    			.colorAttachmentCount = 1,
+    			.pColorAttachments = &colourAttachmentInfo,
+    			.pDepthAttachment = &depthAttachmentInfo,
+    		};
+    		vkCmdBeginRendering(commandBuffer, &renderingInfo);
+		
+            const VkViewport viewport{
+                .width = static_cast<float>(windowWidth), 
+                .height = static_cast<float>(windowHeight),
+                .minDepth = 0.0f, 
+                .maxDepth = 1.0f,
+            };
+    		vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+		
+            const VkRect2D scissor{ 
+                .extent{ 
+                    .width = static_cast<uint32_t>(windowWidth),
+                    .height = static_cast<uint32_t>(windowHeight),
+                },
+            };
+    		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    		vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+
+            // The code that renders the mesh
+            const VkDeviceSize vertexOffset = 0;
+            const VkBuffer vertexBuffer = gpuScene.vertexBuffer.GetHandle();
+    		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &vertexOffset);
+    		vkCmdBindIndexBuffer(commandBuffer, gpuScene.indexBuffer.GetHandle(), 0, VK_INDEX_TYPE_UINT32);
+
+            // One draw per mesh, each with its own material.
+            for (const Mesh& mesh : gpuScene.meshes)
+            {
+                const PushConstants pushConstants{
+                    .shaderData = shaderDataBuffers[frameIndex].deviceAddress,
+                    .materials = gpuScene.materialBuffer.GetDeviceAddress(),
+                    .materialIndex = mesh.materialIndex,
+                };
+                vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants), &pushConstants);
+                vkCmdDrawIndexed(commandBuffer, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+            }
+    		vkCmdEndRendering(commandBuffer);
+
+    		const VkImageMemoryBarrier2 barrierPresent{
+    			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+    			.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    			.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    			.dstAccessMask = 0,
+    			.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+    			.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    			.image = images[imageIndex],
+    			.subresourceRange{
                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
                     .levelCount = 1, 
                     .layerCount = 1,
                 },
-			},
-			VkImageMemoryBarrier2{
-				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-				.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-				.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-				.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-				.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-				.newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-				.image = depthImage,
-				.subresourceRange{
-                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 
-                    .levelCount = 1, 
-                    .layerCount = 1,
-                },
-			},
-		};
-		
-        const VkDependencyInfo barrierDependencyInfo{
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
-            .imageMemoryBarrierCount = 2, 
-            .pImageMemoryBarriers = outputBarriers.data(),
-        };
-        vkCmdPipelineBarrier2(commandBuffer, &barrierDependencyInfo);
+    		};
 
-		const VkRenderingAttachmentInfo colourAttachmentInfo{
-			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-			.imageView = imageViews[imageIndex],
-			.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-			.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-			.clearValue{
-                .color{ {0.0f, 0.0f, 0.0f, 1.0f} },
-            },
-		};
-		const VkRenderingAttachmentInfo depthAttachmentInfo{
-			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-			.imageView = depthImageView,
-			.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-			.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-			.clearValue = {
-                .depthStencil = {
-                    .depth = 1.0f,
-                    .stencil = 0,
-                },
-            },
-		};
-
-		const VkRenderingInfo renderingInfo{
-			.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-			.renderArea{
-                .extent{
-                    .width = static_cast<uint32_t>(windowWidth), 
-                    .height = static_cast<uint32_t>(windowHeight),
-                },
-            },
-			.layerCount = 1,
-			.colorAttachmentCount = 1,
-			.pColorAttachments = &colourAttachmentInfo,
-			.pDepthAttachment = &depthAttachmentInfo,
-		};
-		vkCmdBeginRendering(commandBuffer, &renderingInfo);
-		
-        const VkViewport viewport{
-            .width = static_cast<float>(windowWidth), 
-            .height = static_cast<float>(windowHeight),
-            .minDepth = 0.0f, 
-            .maxDepth = 1.0f,
-        };
-		vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-		
-        const VkRect2D scissor{ 
-            .extent{ 
-                .width = static_cast<uint32_t>(windowWidth),
-                .height = static_cast<uint32_t>(windowHeight),
-            },
-        };
-		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-		vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
-
-        // The code that renders the mesh
-        const VkDeviceSize vertexOffset = 0;
-        const VkBuffer vertexBuffer = gpuScene.vertexBuffer.GetHandle();
-		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &vertexOffset);
-		vkCmdBindIndexBuffer(commandBuffer, gpuScene.indexBuffer.GetHandle(), 0, VK_INDEX_TYPE_UINT32);
-
-        // One draw per mesh, each with its own material.
-        for (const Mesh& mesh : gpuScene.meshes)
-        {
-            const PushConstants pushConstants{
-                .shaderData = shaderDataBuffers[frameIndex].deviceAddress,
-                .materials = gpuScene.materialBuffer.GetDeviceAddress(),
-                .materialIndex = mesh.materialIndex,
+    		const VkDependencyInfo barrierPresentDependencyInfo{
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
+                .imageMemoryBarrierCount = 1, 
+                .pImageMemoryBarriers = &barrierPresent,
             };
-            vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushConstants), &pushConstants);
-            vkCmdDrawIndexed(commandBuffer, mesh.indexCount, 1, mesh.firstIndex, 0, 0);
+    		vkCmdPipelineBarrier2(commandBuffer, &barrierPresentDependencyInfo);
         }
-		vkCmdEndRendering(commandBuffer);
-
-		const VkImageMemoryBarrier2 barrierPresent{
-			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-			.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-			.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-			.dstAccessMask = 0,
-			.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-			.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-			.image = images[imageIndex],
-			.subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                .levelCount = 1, 
-                .layerCount = 1,
-            },
-		};
-
-		const VkDependencyInfo barrierPresentDependencyInfo{
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
-            .imageMemoryBarrierCount = 1, 
-            .pImageMemoryBarriers = &barrierPresent,
-        };
-		vkCmdPipelineBarrier2(commandBuffer, &barrierPresentDependencyInfo);
 		vkCheckErrors(vkEndCommandBuffer(commandBuffer));
 
         // -------------------------------------------------- SUBMIT QUEUE -------------------------------------------------- // 
@@ -1847,7 +1911,11 @@ int main(int argc, char** argv)
 
     vkDeviceWaitIdle(device);
 
-    // Destroy Graphics Pipeline 
+    // Destroy Software Ray Tracing
+
+    DestroySoftwareRT(uploadContext, softwareRT);
+
+    // Destroy Graphics Pipeline
 
     vkDestroyPipeline(device, pipeline, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
