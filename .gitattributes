@@ -1,0 +1,2 @@
+# Preserve the original scene bytes for the pinned asset checksums.
+models/** -text
