@@ -1,0 +1,59 @@
+float3 LoadVertexFloat3(uint vertex, uint offset)
+{
+    const uint base = vertex * VERTEX_FLOAT_COUNT + offset;
+    float* vertices = sceneData().vertices;
+    return float3(vertices[base], vertices[base + 1], vertices[base + 2]);
+}
+
+float2 LoadVertexFloat2(uint vertex, uint offset)
+{
+    const uint base = vertex * VERTEX_FLOAT_COUNT + offset;
+    float* vertices = sceneData().vertices;
+    return float2(vertices[base], vertices[base + 1]);
+}
+
+uint3 LoadTriangleIndices(uint triangle)
+{
+    const uint base = triangle * 3;
+    uint* indices = sceneData().indices;
+    return uint3(indices[base], indices[base + 1], indices[base + 2]);
+}
+
+Material LoadTriangleMaterial(uint triangle)
+{
+    return sceneData().materials[sceneData().triangleMaterials[triangle]];
+}
+
+// Interpolates a float2 / float3 vertex attribute at a point of the triangle given by its barycentric coordinates.
+float2 InterpolateFloat2(uint3 indices, uint offset, float2 barycentrics)
+{
+    const float w0 = 1.0f - barycentrics.x - barycentrics.y;
+    return w0 * LoadVertexFloat2(indices.x, offset) + barycentrics.x * LoadVertexFloat2(indices.y, offset) + barycentrics.y * LoadVertexFloat2(indices.z, offset);
+}
+
+float3 InterpolateFloat3(uint3 indices, uint offset, float2 barycentrics)
+{
+    const float w0 = 1.0f - barycentrics.x - barycentrics.y;
+    return w0 * LoadVertexFloat3(indices.x, offset) + barycentrics.x * LoadVertexFloat3(indices.y, offset) + barycentrics.y * LoadVertexFloat3(indices.z, offset);
+}
+
+float4 SampleTexture(uint texture, float2 texCoord)
+{
+    // Compute shaders have no screen-space derivatives to choose a mip level from, so the full-resolution level is used.
+    return textures[NonUniformResourceIndex(texture)].SampleLevel(texCoord, 0.0f);
+}
+
+// Alpha testing, as the rasteriser's `discard`: a hit on a cut-out part of an alpha-masked surface (leaves, fences)
+// does not count, and the ray goes on to whatever lies behind it.
+bool IsOpaqueAt(uint triangle, float2 barycentrics)
+{
+    const Material material = LoadTriangleMaterial(triangle);
+    if (material.alphaMode != ALPHA_MODE_MASK)
+    {
+        return true;
+    }
+
+    const float2 texCoord = InterpolateFloat2(LoadTriangleIndices(triangle), VERTEX_TEXCOORD_OFFSET, barycentrics);
+    const float alpha = material.baseColour.a * SampleTexture(material.baseColourTexture, texCoord).a;
+    return alpha >= material.alphaCutoff;
+}

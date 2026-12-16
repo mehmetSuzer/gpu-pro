@@ -1,0 +1,159 @@
+// Avatar space has its origin at the soles and +Z towards the face.
+// Each part is an ellipsoid. Keep only the nearest positive intersection.
+struct PartHit
+{
+    float t;
+    float3 normal;
+    float3 colour;
+    float glow;
+};
+
+void part(float3 o, float3 d, float3 center, float3 radius, float3 colour,
+          float glow, inout PartHit hit)
+{
+    float3 p = (o - center) / radius;
+    float3 v = d / radius;
+    float a = dot(v, v);
+    float b = dot(p, v);
+    float h = b * b - a * (dot(p, p) - 1.0);
+    if (h < 0.0) return;
+    float t = (-b - sqrt(h)) / a;
+    if (t <= 0.0001 || t >= hit.t) return;
+    hit.t = t;
+    hit.normal = normalize((p + t * v) / radius);
+    hit.colour = colour;
+    hit.glow = glow;
+}
+
+float4 avatar(WalkData w, float3 origin, float3 direction, float farT)
+{
+    float3 f = float3(w.facing.x, 0, w.facing.y);
+    float3 r = float3(-f.z, 0, f.x);
+    float3 p = (origin - w.player.xyz) / w.player.w;
+    float3 o = float3(dot(p, r), p.y, dot(p, f));
+    float3 d = float3(dot(direction, r), direction.y, dot(direction, f));
+    float3 delta = o - float3(0, 0.92, 0);
+    float closest = clamp(-dot(delta, d), 0.0, farT / w.player.w);
+    delta += closest * d;
+    if (dot(delta, delta) > 0.94) return float4(0,0,0,-1);
+
+    PartHit hit = {};
+    hit.t = farT / w.player.w;
+    const float3 shell = float3(0.94, 0.37, 0.047);
+    const float3 dark = float3(0.032, 0.055, 0.085);
+    const float3 ivory = float3(0.83, 0.86, 0.79);
+    const float3 cyan = float3(0.05, 0.85, 1.0);
+    part(o,d,float3(0,0.84,0),float3(.225,.18,.16),dark,0,hit);
+    part(o,d,float3(0,1.10,0),float3(.263,.31,.178),ivory,0,hit);
+    part(o,d,float3(0,1.18,.042),float3(.252,.186,.166),shell,0,hit);
+    part(o,d,float3(0,1.16,.205),float3(.088,.037,.014),dark,0,hit);
+    part(o,d,float3(0,1.16,.216),float3(.062,.014,.006),cyan,1,hit);
+    part(o,d,float3(0,1.115,-.147),float3(.193,.24,.122),dark,0,hit);
+    part(o,d,float3(0,1.116,-.202),float3(.153,.195,.089),shell,0,hit);
+    part(o,d,float3(0,1.16,-.285),float3(.096,.018,.012),cyan,1,hit);
+    part(o,d,float3(0,1.36,0),float3(.154,.123,.14),dark,0,hit);
+    part(o,d,float3(0,1.58,0),float3(.258,.226,.237),ivory,0,hit);
+    part(o,d,float3(0,1.569,.108),float3(.248,.156,.17),dark,0,hit);
+    [unroll]
+    for (int i=0; i<2; ++i)
+    {
+        float s = i == 0 ? -1.0 : 1.0;
+        part(o,d,float3(s*.088,1.577,.262),float3(.023,.046,.014),cyan,1,hit);
+        part(o,d,float3(s*.244,1.56,0),float3(.049,.1,.093),shell,0,hit);
+        part(o,d,float3(s*.293,1.205,0),float3(.108,.113,.123),shell,0,hit);
+        part(o,d,float3(s*.318,1.038,0),float3(.075,.175,.08),dark,0,hit);
+        part(o,d,float3(s*.342,.865,.015),float3(.088,.15,.092),ivory,0,hit);
+        part(o,d,float3(s*.344,.707,.046),float3(.075,.094,.084),dark,0,hit);
+        part(o,d,float3(s*.138,.631,0),float3(.101,.221,.112),dark,0,hit);
+        part(o,d,float3(s*.142,.473,.04),float3(.105,.114,.112),shell,0,hit);
+        part(o,d,float3(s*.148,.29,0),float3(.106,.195,.114),ivory,0,hit);
+        part(o,d,float3(s*.15,.097,.045),float3(.128,.098,.179),dark,0,hit);
+    }
+    if (hit.t >= farT / w.player.w) return float4(0,0,0,-1);
+    float3 n = hit.normal;
+    float3 key = normalize(float3(-.6,.9,.42));
+    float rim = pow(1.0 - saturate(dot(-d,n)), 3.0);
+    float spec = pow(saturate(dot(reflect(d,n),key)), 32.0);
+    float3 lit = hit.colour * (.30 + .75 * max(0.0,dot(n,key)) + hit.glow)
+        + float3(.19,.28,.35)*rim + .64*spec;
+    return float4(lit, hit.t * w.player.w);
+}
+
+// World tracing supplies the nearest mesh and its lighting. Direct rays hide the
+// first-person body. Secondary rays always see it, including off-screen parts.
+float3 walkColour(WalkData w, float3 o, float3 d, float maxDistance)
+{
+    // Stop the primary ray at the nearest opaque analytic surface. Still trace
+    // up to it so mesh occluders win, but skip shading hidden walls and props.
+    float3 local = (o - w.mirror.xyz) / w.player.w;
+    float mirrorT = w.mirror.w > 0 && abs(d.x) > 1e-6 ? -local.x / d.x : -1;
+    float edge = 1.0;
+    float limit = maxDistance;
+    if (mirrorT > 0 && mirrorT * w.player.w < limit)
+    {
+        float2 uv = (local + mirrorT*d).zy - float2(0,1.17);
+        float2 q = abs(uv) - float2(1.08,1.02);
+        edge = length(max(q,0.0)) + min(max(q.x,q.y),0.0) - .15;
+        if (edge < 0.0) limit = mirrorT * w.player.w;
+    }
+    float4 body = float4(0,0,0,-1);
+    if (w.facing.z > 0)
+    {
+        body = avatar(w,o,d,limit);
+        if (body.w > 0) limit = body.w;
+    }
+    float4 world = traceWorld(o,d,limit,false);
+    float farT = world.w < 0 ? limit : world.w;
+    float3 colour = world.xyz;
+    float waterT = w.facing.w > 0 && d.y < -1e-6 ? (.008 - local.y) / d.y : -1;
+    float3 normal = float3(1,0,0);
+    float weight = 0;
+    float surface = 0;
+    if (world.w < 0 && body.w > 0) colour = body.rgb;
+    else if (world.w < 0 && edge < 0.0)
+    {
+        if (edge > -.064 || d.x > 0)
+        {
+            float bevel = 1.0 - smoothstep(0.0,.015,abs(edge+.035));
+            return float3(.11,.065,.028) + bevel * float3(.55,.38,.15);
+        }
+        surface = mirrorT;
+        weight = .95;
+        colour = float3(.22,.32,.4);
+    }
+
+    if (waterT > 0 && waterT*w.player.w < farT && (weight == 0 || waterT < surface))
+    {
+        float2 p = (local + waterT*d).xz;
+        float ripples = sin(8.0*p.x + 3.0*p.y) + cos(11.0*p.y - 5.0*p.x);
+        float shore = min(length((p-float2(2.02,.16))/float2(1.33,.75)),
+                         length((p-float2(3.2,-.55))/float2(.91,.42))) + .05*ripples;
+        if (shore < 1.0)
+        {
+            surface = waterT;
+            weight = (.57 + .39*pow(1.0+d.y,3.0)) * (1.0 - smoothstep(.962,1.0,shore));
+            normal = normalize(float3(.003*ripples,1,.004*sin(p.x*19.0+p.y*7.0)));
+            colour *= float3(.50,.65,.79);
+        }
+    }
+    if (w.reflections != 0 && weight > 0)
+    {
+        float3 bounce = reflect(d,normal);
+        float3 start = o + d*(surface*w.player.w) + normal*(.001*w.player.w);
+        float4 reflectedBody = avatar(w,start,bounce,160.0);
+        float4 reflected = traceWorld(start,bounce,reflectedBody.w > 0 ? reflectedBody.w : 160.0,true);
+        float3 reflectedColour = reflected.w > 0 ? reflected.rgb : reflectedBody.rgb;
+        if (reflected.w > 0)
+        {
+            float3 foot = (start + bounce * reflected.w - w.player.xyz) / w.player.w;
+            reflectedColour *= 1.0 - .78 * exp(-dot(foot,foot)*9.0);
+        }
+        colour = lerp(colour,reflectedColour,weight);
+    }
+    if (world.w > 0)
+    {
+        float3 foot = (o + d*world.w - w.player.xyz) / w.player.w;
+        colour *= 1.0 - .64 * exp(-dot(foot,foot)*10.0);
+    }
+    return colour;
+}

@@ -1,0 +1,9 @@
+// Shared with engine/walk.hpp. The player and reflective surfaces are dynamic
+// analytic geometry, independent of the static triangle acceleration structures.
+struct WalkData
+{
+    float4 player;
+    float4 facing;
+    float4 mirror;
+    uint reflections;
+};

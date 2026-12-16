@@ -41,6 +41,8 @@ add_executable(${PROJECT_NAME}
     engine/image.cpp
     engine/gpu_scene.hpp
     engine/gpu_scene.cpp
+    engine/ray_tracing.hpp
+    engine/ray_tracing.cpp
     engine/software_rt.hpp
     engine/software_rt.cpp
     engine/stb_image.h
@@ -63,7 +65,7 @@ set(SHADERS_SOURCE_DIR ${CMAKE_SOURCE_DIR}/shaders)
 set(SHADERS_BINARY_DIR ${CMAKE_BINARY_DIR}/shaders)
 
 if (EXISTS ${SHADERS_SOURCE_DIR})
-    file(GLOB_RECURSE ABSOLUTE_SLANG_PATHS "${SHADERS_SOURCE_DIR}/*.slang")
+    file(GLOB_RECURSE ABSOLUTE_SLANG_PATHS CONFIGURE_DEPENDS "${SHADERS_SOURCE_DIR}/*.slang")
     set(ABSOLUTE_SPIRV_PATHS)
 
     foreach(ABSOLUTE_SLANG_PATH ${ABSOLUTE_SLANG_PATHS})
@@ -74,14 +76,20 @@ if (EXISTS ${SHADERS_SOURCE_DIR})
         get_filename_component(ABSOLUTE_SPIRV_SUBDIR ${ABSOLUTE_SPIRV_PATH} DIRECTORY)
         file(MAKE_DIRECTORY "${ABSOLUTE_SPIRV_SUBDIR}")
 
+        set(SLANG_ENTRY_POINT_FLAGS)
+        if (RELATIVE_SLANG_PATH STREQUAL "ray_tracing.slang" OR RELATIVE_SLANG_PATH STREQUAL "ray_present.slang")
+            list(APPEND SLANG_ENTRY_POINT_FLAGS -fvk-use-entrypoint-name -emit-spirv-directly)
+        endif()
+
         add_custom_command(
             OUTPUT ${ABSOLUTE_SPIRV_PATH}
             COMMAND ${SLANGC_EXECUTABLE}
                 ${ABSOLUTE_SLANG_PATH}
                 -target spirv
                 -profile spirv_1_4
+                ${SLANG_ENTRY_POINT_FLAGS}
                 -o ${ABSOLUTE_SPIRV_PATH}
-                DEPENDS ${ABSOLUTE_SLANG_PATH}
+                DEPENDS ${ABSOLUTE_SLANG_PATH} "${SHADERS_SOURCE_DIR}/scene.slangh" "${SHADERS_SOURCE_DIR}/ray_access.slangh" "${SHADERS_SOURCE_DIR}/walk.slangh" "${SHADERS_SOURCE_DIR}/walk_data.slangh"
                 COMMENT "Compiling ${RELATIVE_SLANG_PATH} to ${RELATIVE_SPIRV_PATH}"
             VERBATIM
         )
