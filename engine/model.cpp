@@ -202,6 +202,17 @@ bool LoadOBJ(const std::string& path, Scene& sceneOut) noexcept
                 mesh.indices[faceIndexOffset + 2],
             };
 
+            for (const auto& corner : corners)
+            {
+                if (corner.vertex_index < 0 || size_t(corner.vertex_index) >= attributes.vertices.size() / 3 ||
+                    (corner.normal_index >= 0 && size_t(corner.normal_index) >= attributes.normals.size() / 3) ||
+                    (corner.texcoord_index >= 0 && size_t(corner.texcoord_index) >= attributes.texcoords.size() / 2))
+                {
+                    Log::Error("TINYOBJ", "invalid vertex reference in {}", path);
+                    return false;
+                }
+            }
+
             // Fallback for files without normals: use the flat face normal.
             const glm::vec3 p0 = GetPosition(attributes, corners[0]);
             const glm::vec3 p1 = GetPosition(attributes, corners[1]);
@@ -395,7 +406,11 @@ namespace
             }
         }
 
-        if (positionAccessor == nullptr || positionAccessor->count == 0)
+        if (positionAccessor == nullptr || positionAccessor->count == 0 || positionAccessor->type != cgltf_type_vec3 ||
+            (normalAccessor && normalAccessor->type != cgltf_type_vec3) ||
+            (tangentAccessor && tangentAccessor->type != cgltf_type_vec4) ||
+            (texCoordAccessor && texCoordAccessor->type != cgltf_type_vec2) ||
+            glm::determinant(glm::mat3(worldMatrix)) == 0.0f)
         {
             ++context.skippedPrimitiveCount;
             return;
