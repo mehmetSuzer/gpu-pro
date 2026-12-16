@@ -22,6 +22,10 @@ find_program(SLANGC_EXECUTABLE slangc REQUIRED)
 find_path(VMA_INCLUDE_DIR vk_mem_alloc.h HINTS ${Vulkan_INCLUDE_DIRS} PATH_SUFFIXES vma REQUIRED)
 
 add_executable(${PROJECT_NAME}
+    engine/bvh.hpp
+    engine/bvh.cpp
+    engine/walk.hpp
+    engine/walk.cpp
     engine/camera.hpp
     engine/camera.cpp
     engine/error.hpp
@@ -106,6 +110,7 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
     GLM_FORCE_RADIANS
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     SHADERS_DIR="${SHADERS_BINARY_DIR}"
+    MODELS_DIR="${CMAKE_SOURCE_DIR}/models"
     ASSETS_DIR="${ASSETS_BINARY_DIR}"
 )
 
