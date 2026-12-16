@@ -218,7 +218,7 @@ void DrawHistory(ImDrawList* draw, const FrameHistory& history, FrameHistory::Ch
     draw->AddRectFilled(pos, {pos.x + width, pos.y + height}, IM_COL32(10, 17, 29, 248), 7);
     const float left = pos.x + 12, right = pos.x + width - 12;
     const float line = ImGui::GetTextLineHeight();
-    const float row = (height - 2 * line - 32) / 2;
+    const float row = (height - 3 * line - 38) / 2;
     const float chartX = left + 96.f;
     const float y = pos.y + line + 16;
     char text[96];
@@ -247,7 +247,7 @@ void DrawHistory(ImDrawList* draw, const FrameHistory& history, FrameHistory::Ch
         draw->AddText({left, y + row + (row - line) * .5f}, amber, text);
         DrawSeries(draw, {chartX, y}, chartWidth, row - 5, mint, fps);
         DrawSeries(draw, {chartX, y + row}, chartWidth, row - 5, amber, peaks);
-        const float footer = pos.y + height - line - 9;
+        const float footer = pos.y + height - 2 * line - 15;
         std::snprintf(text, sizeof(text), "10s avg  %.1f FPS", all.Fps());
         draw->AddText({left, footer}, muted, text);
         if (width >= 380)
@@ -258,6 +258,27 @@ void DrawHistory(ImDrawList* draw, const FrameHistory& history, FrameHistory::Ch
         std::snprintf(text, sizeof(text), "Peak  %.2f ms", all.peak);
         if (width > 270) alignRight(footer, amber);
 
+        const auto lows = history.Lows(channel);
+        const float bottom = footer + line + 6;
+        constexpr ImU32 lavender = IM_COL32(201, 188, 255, 255);
+        if (lows.count)
+        {
+            // A short history can only give a single-frame estimate.
+            const char* one = lows.count < 100 ? "~" : "";
+            const char* tenth = lows.count < 1000 ? "~" : "";
+            if (width >= 296)
+            {
+                std::snprintf(text, sizeof(text), "1%% low    %s%.1f FPS", one, lows.onePercent);
+                draw->AddText({left, bottom}, lavender, text);
+                std::snprintf(text, sizeof(text), "0.1%% low    %s%.1f FPS", tenth, lows.pointOnePercent);
+                alignRight(bottom, lavender);
+            }
+            else
+            {
+                std::snprintf(text, sizeof(text), "1%% %s%.0f   0.1%% %s%.0f", one, lows.onePercent, tenth, lows.pointOnePercent);
+                draw->AddText({left, bottom}, lavender, text);
+            }
+        }
     }
     else
         draw->AddText({left, y + row * .5f}, muted, gpu ? "Waiting for GPU timing" : "Collecting frames...");
@@ -272,7 +293,7 @@ void DebugMenu::DrawGraphs(const FrameHistory& history, const DebugMenuControls&
     const auto size = ImGui::GetIO().DisplaySize;
     const float half = size.x * .5f;
     const float width = std::min(420.f, (compare ? half : size.x) - 16.f);
-    const float height = 2 * ImGui::GetTextLineHeight() + 94;
+    const float height = 3 * ImGui::GetTextLineHeight() + 100;
     if (width < 180 || size.y < height + 16)
         return;
 
@@ -400,6 +421,10 @@ bool DebugMenu::Build(const DebugMenuInfo& info, DebugMenuControls& controls)
         ImGui::Checkbox("Show FPS", &controls.showFps);
         ImGui::SameLine();
         ImGui::Checkbox("FPS graph (F2)", &controls.showGraph);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Lows use the slowest 1%% and 0.1%% of frames over 10 seconds.\n"
+                "~ marks fewer than 100 or 1,000 samples respectively.\n"
+                "In split view only Combined measures actual presentations.");
         ImGui::TextUnformatted(info.gpuName);
         ImGui::Text("%u x %u  |  %.2f ms/frame", info.extent.width, info.extent.height, info.frameMilliseconds);
 
