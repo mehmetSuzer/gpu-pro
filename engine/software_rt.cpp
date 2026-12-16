@@ -1,6 +1,7 @@
 
 #include "software_rt.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -11,7 +12,6 @@
 
 #include "error.hpp"
 #include "log.hpp"
-#include "model.hpp"
 #include "vertex.hpp"
 
 namespace
@@ -19,16 +19,7 @@ namespace
     // Must match WORKGROUP_SIZE in shaders/raytrace.slang.
     constexpr uint32_t workgroupSize = 8;
 
-    // Must match the [format] of outputImage in shaders/raytrace.slang. sRGB formats usually cannot be storage
-    // images, so the shader writes linear values and the blit converts them to the swapchain's sRGB format,
-    // just as the rasteriser's colour attachment does. 16-bit floats keep dark linear values from banding,
-    // which 8 bits per channel would before the sRGB conversion.
     constexpr VkFormat outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-
-    // Without an acceleration structure every ray tests every triangle, so the cost grows with pixels x triangles.
-    // Larger scenes (Sponza has ~260k triangles) could stall the GPU for seconds per frame and freeze the desktop,
-    // so they are not traced until the BVH exists.
-    constexpr uint32_t maxBruteForceTriangleCount = 20000;
 
     // The shader reads Vertex as 14 floats (VERTEX_FLOAT_COUNT and the offsets in shaders/raytrace.slang).
     static_assert(sizeof(Vertex) == 14 * sizeof(float));
@@ -36,17 +27,7 @@ namespace
     static_assert(offsetof(Vertex, normal) == 3 * sizeof(float));
     static_assert(offsetof(Vertex, texCoord) == 12 * sizeof(float));
 
-    // Must match SceneData in shaders/raytrace.slang. Written once, read by the shader through its address.
-    struct SceneData
-    {
-        VkDeviceAddress vertices;
-        VkDeviceAddress indices;
-        VkDeviceAddress materials;
-        VkDeviceAddress triangleMaterials;
-        uint32_t triangleCount;
-        uint32_t padding[3];
-    };
-    static_assert(offsetof(SceneData, triangleCount) == 32);
+    static_assert(sizeof(BvhNode) == 32 && offsetof(BvhNode, upper) == 16);
 
     // Must match PushConstants in shaders/raytrace.slang. Written every frame.
     struct PushConstants
@@ -57,10 +38,17 @@ namespace
         glm::vec4 cameraForward;  // xyz = viewing direction
         glm::vec4 lightPosition;  // xyz = point light position (object space)
         VkDeviceAddress scene;    // SceneData
-        uint64_t padding;         // the shader's struct is rounded up to its 16-byte alignment
+        uint32_t shadowsEnabled;
+        uint32_t nodeCount;
+        VkDeviceAddress nodes;
+        uint32_t opaqueTriangleCount;
+        uint32_t packedExtent;
+        glm::uvec2 dispatchOffset;
+        VkDeviceAddress walk;
     };
     static_assert(offsetof(PushConstants, scene) == 80);
-    static_assert(sizeof(PushConstants) == 96); // at most 128, the minimum every device supports
+    static_assert(offsetof(PushConstants, nodes) == 96 && offsetof(PushConstants, opaqueTriangleCount) == 104);
+    static_assert(offsetof(PushConstants, dispatchOffset) == 112 && offsetof(PushConstants, walk) == 120 && sizeof(PushConstants) == 128);
 
     // Fills the per-frame push constants from the rasteriser's matrices and light.
     //
@@ -71,7 +59,7 @@ namespace
     // Camera and light are then moved into the scene's object space with the inverse model matrix: transforming them
     // once is cheaper than transforming every triangle, and the vertex buffer (later, the BVH) stays as it is.
     // The axes are not re-normalised, since the shader only combines them linearly before normalising the direction.
-    PushConstants MakePushConstants(const SoftwareRTFrame& frame, VkDeviceAddress sceneData) noexcept
+    PushConstants MakePushConstants(const SoftwareRTFrame& frame, const SoftwareRT& rt, VkRect2D area) noexcept
     {
         const glm::mat4 cameraToWorld = glm::inverse(frame.viewMatrix);
         const glm::mat4 worldToObject = glm::inverse(frame.modelMatrix);
@@ -91,10 +79,16 @@ namespace
             .cameraPosition = worldToObject * glm::vec4(position, 1.0f),
             .cameraRight = glm::vec4(worldToObjectAxes * right, tanHalfFovX),
             .cameraUp = glm::vec4(worldToObjectAxes * up, tanHalfFovY),
-            .cameraForward = glm::vec4(worldToObjectAxes * forward, 0.0f),
+            .cameraForward = glm::vec4(worldToObjectAxes * forward, frame.walk ? 1.0f : 0.0f),
             .lightPosition = worldToObject * glm::vec4(frame.lightPosition, 1.0f),
-            .scene = sceneData,
-            .padding = 0,
+            .scene = rt.sceneAddress,
+            .shadowsEnabled = frame.shadowsEnabled ? 1u : 0u,
+            .nodeCount = frame.useBvh ? rt.nodeCount : 0u,
+            .nodes = rt.bvh.GetDeviceAddress(),
+            .opaqueTriangleCount = frame.useBvh ? rt.opaqueTriangleCount : 0u,
+            .packedExtent = frame.extent.width | (frame.extent.height << 16),
+            .dispatchOffset = {area.offset.x, area.offset.y},
+            .walk = frame.walk,
         };
     }
 
@@ -117,74 +111,19 @@ namespace
         return code;
     }
 
-    // The rasteriser draws one mesh at a time with its material, but a ray can hit any triangle, so the shader needs
-    // each triangle's material: meshes are contiguous index ranges, three indices per triangle.
-    std::vector<uint32_t> BuildTriangleMaterials(const GpuScene& scene) noexcept
-    {
-        std::vector<uint32_t> triangleMaterials(scene.indexCount / 3, 0);
-        for (const Mesh& mesh : scene.meshes)
-        {
-            const uint32_t firstTriangle = mesh.firstIndex / 3;
-            const uint32_t triangleCount = mesh.indexCount / 3;
-            for (uint32_t i = 0; i < triangleCount && firstTriangle + i < triangleMaterials.size(); ++i)
-            {
-                triangleMaterials[firstTriangle + i] = mesh.materialIndex;
-            }
-        }
-        return triangleMaterials;
-    }
-
-    bool CreateSceneBuffers(const UploadContext& context, const GpuScene& scene, SoftwareRT& softwareRT) noexcept
-    {
-        const uint32_t sceneTriangleCount = scene.indexCount / 3;
-        if (sceneTriangleCount == 0)
-        {
-            Log::Error("SOFTWARE_RT", "the scene has no triangles");
-            return false;
-        }
-
-        if (sceneTriangleCount <= maxBruteForceTriangleCount)
-        {
-            softwareRT.triangleCount = sceneTriangleCount;
-        }
-        else
-        {
-            Log::Warning("SOFTWARE_RT", "the scene has {} triangles, more than the {} that can be traced without a BVH; "
-                "pressing R will keep the rasteriser until the BVH exists", sceneTriangleCount, maxBruteForceTriangleCount);
-        }
-
-        const std::vector<uint32_t> triangleMaterials = BuildTriangleMaterials(scene);
-        if (!Buffer::CreateDeviceLocal(context, triangleMaterials.data(), sizeof(uint32_t) * triangleMaterials.size(),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, softwareRT.triangleMaterialBuffer))
-        {
-            return false;
-        }
-
-        // The vertex, index and material buffers are created with the storage buffer usage for this (see UploadScene).
-        const SceneData sceneData{
-            .vertices = scene.vertexBuffer.GetDeviceAddress(),
-            .indices = scene.indexBuffer.GetDeviceAddress(),
-            .materials = scene.materialBuffer.GetDeviceAddress(),
-            .triangleMaterials = softwareRT.triangleMaterialBuffer.GetDeviceAddress(),
-            .triangleCount = softwareRT.triangleCount,
-            .padding = {},
-        };
-        return Buffer::CreateDeviceLocal(context, &sceneData, sizeof(SceneData), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, softwareRT.sceneDataBuffer);
-    }
-
     bool CreateOutputImage(const UploadContext& context, VkExtent2D extent, SoftwareRT& softwareRT) noexcept
     {
-        if (!Image::Create(context, outputFormat, extent, 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        if (!Image::Create(context, outputFormat, extent, 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_IMAGE_ASPECT_COLOR_BIT, softwareRT.outputImage))
         {
             return false;
         }
 
-        const VkDescriptorImageInfo outputImageInfo{
+        VkDescriptorImageInfo outputImageInfo{
             .imageView = softwareRT.outputImage.GetView(),
             .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
         };
-        const VkWriteDescriptorSet writeDescriptorSet{
+        VkWriteDescriptorSet writeDescriptorSet{
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = softwareRT.outputSet,
             .dstBinding = 0,
@@ -193,11 +132,24 @@ namespace
             .pImageInfo = &outputImageInfo,
         };
         vkUpdateDescriptorSets(context.device, 1, &writeDescriptorSet, 0, nullptr);
+        outputImageInfo.imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+        writeDescriptorSet.dstSet = softwareRT.presentSet;
+        writeDescriptorSet.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        vkUpdateDescriptorSets(context.device, 1, &writeDescriptorSet, 0, nullptr);
         return true;
     }
 }
 
-bool CreateSoftwareRT(const UploadContext& context, VkExtent2D extent, VkFormat swapchainFormat, const GpuScene& scene,
+VkExtent2D BruteForceExtent(VkExtent2D extent, uint32_t triangles) noexcept
+{
+    const double budget = triangles > 20000 ? 900'000'000.0 : 2'500'000'000.0;
+    const double work = double(extent.width) * extent.height * triangles;
+    if (work <= budget) return extent;
+    const double scale = std::sqrt(budget / work);
+    return {std::max(1u, uint32_t(extent.width * scale)), std::max(1u, uint32_t(extent.height * scale))};
+}
+
+bool CreateSoftwareRT(const UploadContext& context, VkExtent2D extent, std::span<const BvhNode> nodes, const GpuScene& scene,
     VkDescriptorSetLayout textureSetLayout, VkDescriptorSet textureSet, SoftwareRT& softwareRTOut) noexcept
 {
     SoftwareRT softwareRT{};
@@ -207,33 +159,24 @@ bool CreateSoftwareRT(const UploadContext& context, VkExtent2D extent, VkFormat 
 
     VkFormatProperties outputFormatProperties{};
     vkGetPhysicalDeviceFormatProperties(context.physicalDevice, outputFormat, &outputFormatProperties);
-    const VkFormatFeatureFlags outputFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    const VkFormatFeatureFlags outputFeatures = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     if ((outputFormatProperties.optimalTilingFeatures & outputFeatures) != outputFeatures)
     {
-        Log::Error("SOFTWARE_RT", "the output format cannot be used as a storage image and blit source on this device");
+        Log::Error("SOFTWARE_RT", "the output format cannot be used as a storage and sampled image on this device");
         return false;
     }
 
-    VkFormatProperties swapchainFormatProperties{};
-    vkGetPhysicalDeviceFormatProperties(context.physicalDevice, swapchainFormat, &swapchainFormatProperties);
-    if ((swapchainFormatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0)
-    {
-        Log::Error("SOFTWARE_RT", "the swapchain format cannot be a blit destination on this device");
+    softwareRT.nodeCount = static_cast<uint32_t>(nodes.size());
+    if (nodes.empty() || !Buffer::CreateDeviceLocal(context, nodes.data(), nodes.size_bytes(),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, softwareRT.bvh))
         return false;
-    }
-
-    // ---------------------------------------- SCENE ---------------------------------------- //
-
-    if (!CreateSceneBuffers(context, scene, softwareRT))
-    {
-        DestroySoftwareRT(context, softwareRT);
-        return false;
-    }
+    softwareRT.sceneAddress = scene.sceneDataBuffer.GetDeviceAddress();
+    softwareRT.opaqueTriangleCount = scene.opaqueTriangleCount;
 
     // ---------------------------------------- DESCRIPTORS ---------------------------------------- //
 
     // Set 0 is the rasteriser's texture set; set 1 (this one) holds the output image.
-    const VkDescriptorSetLayoutBinding outputImageBinding{
+    VkDescriptorSetLayoutBinding outputImageBinding{
         .binding = 0,
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         .descriptorCount = 1,
@@ -251,15 +194,22 @@ bool CreateSoftwareRT(const UploadContext& context, VkExtent2D extent, VkFormat 
         return false;
     }
 
-    const VkDescriptorPoolSize descriptorPoolSize{
-        .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        .descriptorCount = 1,
+    outputImageBinding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    outputImageBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    if (vkCheckErrors(vkCreateDescriptorSetLayout(context.device, &descriptorSetLayoutCreateInfo, nullptr, &softwareRT.presentSetLayout)) != VK_SUCCESS)
+    {
+        DestroySoftwareRT(context, softwareRT);
+        return false;
+    }
+    const std::array poolSizes{
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
     };
     const VkDescriptorPoolCreateInfo descriptorPoolCreateInfo{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1,
-        .poolSizeCount = 1,
-        .pPoolSizes = &descriptorPoolSize,
+        .maxSets = 2,
+        .poolSizeCount = 2,
+        .pPoolSizes = poolSizes.data(),
     };
     if (vkCheckErrors(vkCreateDescriptorPool(context.device, &descriptorPoolCreateInfo, nullptr, &softwareRT.descriptorPool)) != VK_SUCCESS)
     {
@@ -268,18 +218,23 @@ bool CreateSoftwareRT(const UploadContext& context, VkExtent2D extent, VkFormat 
         return false;
     }
 
+    const std::array layouts{softwareRT.outputSetLayout, softwareRT.presentSetLayout};
+    std::array<VkDescriptorSet, 2> sets{};
     const VkDescriptorSetAllocateInfo descriptorSetAllocateInfo{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = softwareRT.descriptorPool,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &softwareRT.outputSetLayout,
+        .descriptorSetCount = 2,
+        .pSetLayouts = layouts.data(),
     };
-    if (vkCheckErrors(vkAllocateDescriptorSets(context.device, &descriptorSetAllocateInfo, &softwareRT.outputSet)) != VK_SUCCESS)
+    if (vkCheckErrors(vkAllocateDescriptorSets(context.device, &descriptorSetAllocateInfo, sets.data())) != VK_SUCCESS)
     {
         Log::Error("SOFTWARE_RT", "failed to allocate descriptor set");
         DestroySoftwareRT(context, softwareRT);
         return false;
     }
+
+    softwareRT.outputSet = sets[0];
+    softwareRT.presentSet = sets[1];
 
     // ---------------------------------------- OUTPUT IMAGE ---------------------------------------- //
 
@@ -348,8 +303,8 @@ bool CreateSoftwareRT(const UploadContext& context, VkExtent2D extent, VkFormat 
     }
 
     softwareRTOut = std::move(softwareRT);
-    Log::Info("SOFTWARE_RT", "created software ray tracing backend ({}x{} output, {} triangles, brute force)",
-        extent.width, extent.height, softwareRTOut.triangleCount);
+    Log::Info("SOFTWARE_RT", "created software ray tracing backend ({}x{} output, {} triangles, {} BVH nodes)",
+        extent.width, extent.height, scene.indexCount / 3, softwareRTOut.nodeCount);
     return true;
 }
 
@@ -365,16 +320,17 @@ bool ResizeSoftwareRT(const UploadContext& context, VkExtent2D extent, SoftwareR
     return CreateOutputImage(context, extent, softwareRT);
 }
 
-void RecordSoftwareRT(VkCommandBuffer commandBuffer, const SoftwareRT& softwareRT, VkImage swapchainImage, VkExtent2D swapchainExtent,
-    const SoftwareRTFrame& frame) noexcept
+void RecordSoftwareRT(VkCommandBuffer commandBuffer, const SoftwareRT& softwareRT,
+    VkRect2D area, const SoftwareRTFrame& frame) noexcept
 {
+    if (!area.extent.width || !area.extent.height)
+        return;
     const VkImage outputImage = softwareRT.outputImage.GetHandle();
-    const VkExtent2D outputExtent = softwareRT.outputImage.GetExtent();
 
-    // Output image: wait for the previous frame's blit to finish reading it before the shader overwrites it.
-    // Its old content is discarded (UNDEFINED), since the shader writes every pixel.
+    // Output image: wait for the previous frame's fullscreen pass to finish reading it before the shader overwrites it.
+    // Discard the old contents. Presentation is scissored to the region written below.
     CmdImageBarrier(commandBuffer, MakeImageBarrier(outputImage, 0, 1,
-        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_UNDEFINED,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL));
 
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, softwareRT.pipeline);
@@ -382,42 +338,18 @@ void RecordSoftwareRT(VkCommandBuffer commandBuffer, const SoftwareRT& softwareR
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, softwareRT.pipelineLayout,
         0, static_cast<uint32_t>(descriptorSets.size()), descriptorSets.data(), 0, nullptr);
 
-    const PushConstants pushConstants = MakePushConstants(frame, softwareRT.sceneDataBuffer.GetDeviceAddress());
+    const PushConstants pushConstants = MakePushConstants(frame, softwareRT, area);
     vkCmdPushConstants(commandBuffer, softwareRT.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushConstants), &pushConstants);
 
     // One thread per pixel, rounded up to whole workgroups.
     vkCmdDispatch(commandBuffer,
-        (outputExtent.width + workgroupSize - 1) / workgroupSize,
-        (outputExtent.height + workgroupSize - 1) / workgroupSize,
+        (area.extent.width + workgroupSize - 1) / workgroupSize,
+        (area.extent.height + workgroupSize - 1) / workgroupSize,
         1);
 
-    // Output image: the shader's writes must be visible to the blit.
     CmdImageBarrier(commandBuffer, MakeImageBarrier(outputImage, 0, 1,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
-
-    // Swapchain image: the source stage matches the acquire semaphore's wait stage, so the blit waits for the
-    // presentation engine to release the image.
-    CmdImageBarrier(commandBuffer, MakeImageBarrier(swapchainImage, 0, 1,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_UNDEFINED,
-        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
-
-    // A blit (not a copy) because it converts the linear output format to the swapchain's sRGB format.
-    const VkImageBlit blitRegion{
-        .srcSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
-        .srcOffsets = { {0, 0, 0}, {static_cast<int32_t>(outputExtent.width), static_cast<int32_t>(outputExtent.height), 1} },
-        .dstSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .baseArrayLayer = 0, .layerCount = 1 },
-        .dstOffsets = { {0, 0, 0}, {static_cast<int32_t>(swapchainExtent.width), static_cast<int32_t>(swapchainExtent.height), 1} },
-    };
-    vkCmdBlitImage(commandBuffer,
-        outputImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        1, &blitRegion, VK_FILTER_NEAREST);
-
-    // Swapchain image: ready to present. The destination stage matches the render-complete semaphore's signal stage.
-    CmdImageBarrier(commandBuffer, MakeImageBarrier(swapchainImage, 0, 1,
-        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR));
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL));
 }
 
 void DestroySoftwareRT(const UploadContext& context, SoftwareRT& softwareRT) noexcept
@@ -426,8 +358,7 @@ void DestroySoftwareRT(const UploadContext& context, SoftwareRT& softwareRT) noe
     vkDestroyPipelineLayout(context.device, softwareRT.pipelineLayout, nullptr);
     vkDestroyShaderModule(context.device, softwareRT.shaderModule, nullptr);
     softwareRT.outputImage.Destroy();
-    softwareRT.sceneDataBuffer.Destroy();
-    softwareRT.triangleMaterialBuffer.Destroy();
+    vkDestroyDescriptorSetLayout(context.device, softwareRT.presentSetLayout, nullptr);
     vkDestroyDescriptorPool(context.device, softwareRT.descriptorPool, nullptr); // also frees the output set
     vkDestroyDescriptorSetLayout(context.device, softwareRT.outputSetLayout, nullptr);
     softwareRT = SoftwareRT{};

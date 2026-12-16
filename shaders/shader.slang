@@ -8,23 +8,7 @@ struct ShaderData
     float3 lightPosition;
 };
 
-// Must match GpuMaterial in engine/gpu_scene.hpp.
-struct Material
-{
-    float4 baseColour;
-    float3 emissive;
-    float metallic;
-    float roughness;
-    float alphaCutoff;
-    uint alphaMode; // 0 = opaque, 1 = mask (alpha test), 2 = blend
-    uint isDoubleSided;
-    uint baseColourTexture;
-    uint metallicRoughnessTexture;
-    uint normalTexture;
-    uint emissiveTexture;
-};
-
-static const uint ALPHA_MODE_MASK = 1;
+#include "scene.slangh"
 
 // Must match PushConstants in engine/main.cpp.
 struct PushConstants
@@ -35,9 +19,6 @@ struct PushConstants
 };
 
 [[vk::push_constant]] PushConstants pushConstants;
-
-// Every texture of the scene; materials refer to them by index.
-Sampler2D textures[];
 
 struct VertexInput
 {
