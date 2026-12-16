@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <string>
 #include <utility>
@@ -73,16 +74,74 @@ namespace
     }
 }
 
-bool UploadScene(const UploadContext& context, const Scene& scene, GpuScene& gpuSceneOut) noexcept
+bool UploadScene(const UploadContext& context, Scene& scene, GpuScene& gpuSceneOut) noexcept
 {
-    if (scene.vertices.empty() || scene.indices.empty())
+    if (scene.vertices.empty() || scene.indices.empty() || scene.indices.size() % 3 ||
+        scene.vertices.size() > UINT32_MAX || scene.indices.size() > UINT32_MAX ||
+        std::ranges::any_of(scene.indices, [&](uint32_t i) { return i >= scene.vertices.size(); }) ||
+        std::ranges::any_of(scene.vertices, [](const Vertex& v) {
+            return !std::isfinite(v.position.x) || !std::isfinite(v.position.y) || !std::isfinite(v.position.z);
+        }))
     {
-        Log::Error("SCENE", "cannot upload an empty scene");
+        Log::Error("SCENE", "invalid or empty triangle scene");
         return false;
     }
 
     const auto startTime = std::chrono::steady_clock::now();
     GpuScene gpuScene{};
+
+    // A single BLAS can describe opaque and masked triangles separately. Preserve
+    // mesh draw order and change only the packed index ranges when needed.
+    uint32_t opaqueIndices = 0;
+    size_t nextIndex = 0;
+    bool sequential = true;
+    const auto masked = [&](const Mesh& mesh) {
+        return !scene.materials.empty() && scene.materials[mesh.materialIndex].alphaMode == AlphaMode::Mask;
+    };
+    for (const auto& mesh : scene.meshes)
+    {
+        if (mesh.indexCount % 3 ||
+            mesh.materialIndex >= std::max<size_t>(1, scene.materials.size()) ||
+            nextIndex + mesh.indexCount > scene.indices.size())
+            return false;
+        sequential &= mesh.firstIndex == nextIndex;
+        if (!masked(mesh))
+            opaqueIndices += mesh.indexCount;
+        nextIndex += mesh.indexCount;
+    }
+    if (nextIndex != scene.indices.size())
+        return false;
+    // Also accept a previously packed scene when re-uploading to another device.
+    uint32_t nextOpaque = 0, nextMasked = opaqueIndices;
+    bool alreadyPacked = true;
+    for (const auto& mesh : scene.meshes)
+    {
+        auto& next = masked(mesh) ? nextMasked : nextOpaque;
+        alreadyPacked &= mesh.firstIndex == next;
+        next += mesh.indexCount;
+    }
+    if (!alreadyPacked)
+    {
+        if (!sequential)
+            return false;
+        std::vector<uint32_t> packed(scene.indices.size());
+        uint32_t opaqueStart = 0, maskedStart = opaqueIndices;
+        for (auto& mesh : scene.meshes)
+        {
+            auto& start = masked(mesh) ? maskedStart : opaqueStart;
+            std::copy_n(scene.indices.begin() + mesh.firstIndex, mesh.indexCount, packed.begin() + start);
+            mesh.firstIndex = start;
+            start += mesh.indexCount;
+        }
+        scene.indices.swap(packed);
+    }
+    gpuScene.opaqueTriangleCount = opaqueIndices / 3;
+    gpuScene.boundsMin = gpuScene.boundsMax = scene.vertices.front().position;
+    for (const auto& vertex : scene.vertices)
+    {
+        gpuScene.boundsMin = glm::min(gpuScene.boundsMin, vertex.position);
+        gpuScene.boundsMax = glm::max(gpuScene.boundsMax, vertex.position);
+    }
 
     // ---------------------------------------- GEOMETRY ---------------------------------------- //
 
@@ -90,7 +149,7 @@ bool UploadScene(const UploadContext& context, const Scene& scene, GpuScene& gpu
     // and as input for building ray tracing acceleration structures.
     const VkBufferUsageFlags geometryUsage =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+        (context.hardwareTracing ? VkBufferUsageFlags{VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR} : 0u);
 
     bool isSuccessful =
         Buffer::CreateDeviceLocal(context, scene.vertices.data(), sizeof(Vertex) * scene.vertices.size(), geometryUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, gpuScene.vertexBuffer) &&
@@ -130,6 +189,27 @@ bool UploadScene(const UploadContext& context, const Scene& scene, GpuScene& gpu
     gpuScene.materialCount = static_cast<uint32_t>(materials.size());
     isSuccessful = isSuccessful &&
         Buffer::CreateDeviceLocal(context, materials.data(), sizeof(GpuMaterial) * materials.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gpuScene.materialBuffer);
+
+    // Both ray backends address the same packed data (shaders/scene.slangh).
+    std::vector<uint32_t> triangleMaterials(scene.indices.size() / 3);
+    for (const auto& mesh : scene.meshes)
+    {
+        std::fill_n(triangleMaterials.begin() + mesh.firstIndex / 3, mesh.indexCount / 3, mesh.materialIndex);
+    }
+    isSuccessful = isSuccessful && Buffer::CreateDeviceLocal(context, triangleMaterials.data(),
+        triangleMaterials.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gpuScene.triangleMaterialBuffer);
+    struct SceneData
+    {
+        VkDeviceAddress vertices, indices, materials, triangleMaterials;
+        uint32_t triangleCount;
+        uint32_t padding[3];
+    };
+    static_assert(offsetof(SceneData, triangleCount) == 32);
+    const SceneData data{gpuScene.vertexBuffer.GetDeviceAddress(), gpuScene.indexBuffer.GetDeviceAddress(),
+        gpuScene.materialBuffer.GetDeviceAddress(), gpuScene.triangleMaterialBuffer.GetDeviceAddress(),
+        gpuScene.indexCount / 3, {}};
+    isSuccessful = isSuccessful && Buffer::CreateDeviceLocal(context, &data, sizeof(data),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gpuScene.sceneDataBuffer);
 
     // ---------------------------------------- SAMPLER ---------------------------------------- //
 

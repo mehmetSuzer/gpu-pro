@@ -23,9 +23,17 @@ bool UploadContext::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& 
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    vkCheckErrors(vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo));
+    if (vkCheckErrors(vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo)) != VK_SUCCESS)
+    {
+        vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
+        return false;
+    }
     record(commandBuffer);
-    vkCheckErrors(vkEndCommandBuffer(commandBuffer));
+    if (vkCheckErrors(vkEndCommandBuffer(commandBuffer)) != VK_SUCCESS)
+    {
+        vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
+        return false;
+    }
 
     const VkFenceCreateInfo fenceCreateInfo{
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,

@@ -105,10 +105,24 @@ bool Buffer::CreateDeviceLocal(const UploadContext& context, const void* data, V
         return false;
     }
     std::memcpy(staging.GetMappedData(), data, static_cast<size_t>(size));
+    if (!staging.Flush())
+        return false;
 
     const bool isSuccessful = context.ImmediateSubmit([&](VkCommandBuffer commandBuffer) {
         const VkBufferCopy region{ .size = size };
         vkCmdCopyBuffer(commandBuffer, staging.GetHandle(), buffer.GetHandle(), 1, &region);
+        const VkMemoryBarrier2 ready{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+        };
+        const VkDependencyInfo dependency{
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1, .pMemoryBarriers = &ready,
+        };
+        vkCmdPipelineBarrier2(commandBuffer, &dependency);
     });
     if (!isSuccessful)
     {

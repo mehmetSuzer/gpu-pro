@@ -1,7 +1,7 @@
 #pragma once
 
 #include <vulkan/vulkan.h>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 #include "upload_context.hpp"
 
@@ -36,6 +36,7 @@ public:
     bool IsValid() const noexcept { return m_buffer != VK_NULL_HANDLE; }
     VkBuffer GetHandle() const noexcept { return m_buffer; }
     VkDeviceSize GetSize() const noexcept { return m_size; }
+    bool Flush() const noexcept { return vmaFlushAllocation(m_allocator, m_allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS; }
     void* GetMappedData() const noexcept { return m_mappedData; } // nullptr unless created with CreateHostVisible
 
     // GPU address for shaders (pointers in Slang) and acceleration structure builds.

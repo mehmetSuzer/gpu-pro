@@ -19,6 +19,7 @@ find_package(glm REQUIRED)
 find_package(Ktx REQUIRED)
 
 find_program(SLANGC_EXECUTABLE slangc REQUIRED)
+find_path(VMA_INCLUDE_DIR vk_mem_alloc.h HINTS ${Vulkan_INCLUDE_DIRS} PATH_SUFFIXES vma REQUIRED)
 
 add_executable(${PROJECT_NAME}
     engine/camera.hpp
@@ -44,6 +45,8 @@ add_executable(${PROJECT_NAME}
     engine/vertex.hpp
     engine/main.cpp
 )
+
+target_include_directories(${PROJECT_NAME} PRIVATE "${VMA_INCLUDE_DIR}")
 
 target_link_libraries(${PROJECT_NAME}
     PRIVATE glfw

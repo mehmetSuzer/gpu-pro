@@ -41,6 +41,11 @@ struct GpuScene
     Buffer vertexBuffer{};
     Buffer indexBuffer{};
     Buffer materialBuffer{};
+    Buffer triangleMaterialBuffer{};
+    Buffer sceneDataBuffer{};
+    uint32_t opaqueTriangleCount = 0;
+    glm::vec3 boundsMin{};
+    glm::vec3 boundsMax{};
     std::vector<Image> textures{};
     VkSampler sampler = VK_NULL_HANDLE;
 
@@ -50,5 +55,6 @@ struct GpuScene
     uint32_t materialCount = 0;
 };
 
-bool UploadScene(const UploadContext& context, const Scene& scene, GpuScene& gpuSceneOut) noexcept;
+// Packs opaque indices first, keeping the CPU and GPU triangle IDs in sync.
+bool UploadScene(const UploadContext& context, Scene& scene, GpuScene& gpuSceneOut) noexcept;
 void DestroyScene(const UploadContext& context, GpuScene& gpuScene) noexcept;

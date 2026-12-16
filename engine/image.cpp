@@ -2,6 +2,7 @@
 #include "image.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -203,6 +204,8 @@ bool Image::CreateTextureFromPixels(const UploadContext& context, const uint8_t*
         return false;
     }
     std::memcpy(staging.GetMappedData(), pixels, static_cast<size_t>(size));
+    if (!staging.Flush())
+        return false;
 
     const VkImage handle = image.GetHandle();
     const bool isSuccessful = context.ImmediateSubmit([&](VkCommandBuffer commandBuffer) {
@@ -272,7 +275,9 @@ bool Image::CreateTextureFromKTX(const UploadContext& context, const std::string
 
     const VkFormat format = ktxTexture_GetVkFormat(ktx);
     const bool needsTranscoding = (ktx->classId == ktxTexture2_c) && ktxTexture2_NeedsTranscoding(reinterpret_cast<ktxTexture2*>(ktx));
-    if (format == VK_FORMAT_UNDEFINED || needsTranscoding || ktx->numDimensions != 2 || ktx->numFaces != 1 || ktx->isArray)
+    if (!ktx->baseWidth || !ktx->baseHeight || !ktx->numLevels || !ktxTexture_GetData(ktx) ||
+        ktx->numLevels > static_cast<uint32_t>(std::bit_width(std::max(ktx->baseWidth, ktx->baseHeight))) ||
+        format == VK_FORMAT_UNDEFINED || needsTranscoding || ktx->numDimensions != 2 || ktx->numFaces != 1 || ktx->isArray)
     {
         Log::Warning("TEXTURE", "{} uses an unsupported KTX layout or format", path);
         return false;
@@ -292,12 +297,16 @@ bool Image::CreateTextureFromKTX(const UploadContext& context, const std::string
         return false;
     }
     std::memcpy(staging.GetMappedData(), ktxTexture_GetData(ktx), ktxTexture_GetDataSize(ktx));
+    if (!staging.Flush())
+        return false;
 
     std::vector<VkBufferImageCopy> regions{};
     for (uint32_t level = 0; level < mipLevels; ++level)
     {
         ktx_size_t offset = 0;
-        ktxTexture_GetImageOffset(ktx, level, 0, 0, &offset);
+        if (ktxTexture_GetImageOffset(ktx, level, 0, 0, &offset) != KTX_SUCCESS ||
+            offset >= ktxTexture_GetDataSize(ktx))
+            return false;
         regions.push_back(VkBufferImageCopy{
             .bufferOffset = offset,
             .imageSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = level, .layerCount = 1 },
