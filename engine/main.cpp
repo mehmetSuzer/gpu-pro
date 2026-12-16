@@ -118,6 +118,7 @@ bool resetCameraCursor = true;
 bool debugMenuOpen = false;
 bool toggleSoftware = false;
 bool toggleComparison = false;
+bool toggleGraph = false;
 bool toggleCamera = false;
 bool jumpRequested = false;
 bool fixedCamera = false;
@@ -181,6 +182,8 @@ static void KeyCallback(GLFWwindow* w, int key, int, int action, int)
 
     if (key == GLFW_KEY_F1 && glfwGetWindowUserPointer(w) != nullptr)
         SetDebugMenuOpen(w, !debugMenuOpen);
+    else if (key == GLFW_KEY_F2)
+        toggleGraph = true;
     else if (key == GLFW_KEY_R && !debugMenuOpen)
         toggleSoftware = true;
     else if (key == GLFW_KEY_C && !debugMenuOpen)
@@ -644,6 +647,7 @@ int main(int argc, char** argv)
         else if (arg == "--no-puddles") controls.puddles = false;
         else if (arg == "--animate") controls.animate = true;
         else if (arg == "--brute-force") bruteForce = true;
+        else if (arg == "--fps-graph") controls.showGraph = true;
         else if (arg == "--no-fps") controls.showFps = false;
         else if (arg == "--menu") showMenu = true;
         else if (arg.starts_with("--frames="))
@@ -659,7 +663,7 @@ int main(int argc, char** argv)
         else if (!arg.starts_with("-") && scenePath.empty()) scenePath = arg;
         else
         {
-            Log::Error("MAIN", "Usage: gpu-pro [scene|--walk=sponza|sibenik|breakfast] [--first-person] [--no-mirror] [--no-puddles] [--renderer=raster|software-rt|vulkan-rt|brute-force] [--compare=MODE] [--walk-profile] [--no-reflections] [--menu] [--no-fps] [--animate] [--brute-force] [--frames=N]");
+            Log::Error("MAIN", "Usage: gpu-pro [scene|--walk=sponza|sibenik|breakfast] [--first-person] [--no-mirror] [--no-puddles] [--renderer=raster|software-rt|vulkan-rt|brute-force] [--compare=MODE] [--walk-profile] [--no-reflections] [--menu] [--no-fps] [--fps-graph] [--animate] [--brute-force] [--frames=N]");
             return -1;
         }
     }
@@ -1277,7 +1281,17 @@ int main(int argc, char** argv)
     double nextFpsLog = previousTime + 1.0;
     double fps = 0.0;
     uint32_t fpsFrames = 0;
+    FrameHistory history;
+    struct Presentation { double time = 0, intervalMs = 0; };
+    std::array<Presentation, maxFrameCountInFlight> presentations{};
+    double previousPresent = 0;
+    const auto resetHistory = [&] {
+        history.Clear();
+        presentations.fill({});
+        previousPresent = 0;
+    };
     const auto restartFps = [&] {
+        resetHistory();
         fpsStart = previousTime = glfwGetTime();
         fpsFrames = 0;
         fps = 0.0;
@@ -1288,6 +1302,8 @@ int main(int argc, char** argv)
     std::vector<double> rightSamples;
     VkExtent2D lastGrid{};
     bool wasComparing = false;
+    bool graphEnabled = false;
+    Renderer graphLeft = controls.renderer, graphRight = controls.other;
     constexpr uint32_t warmupFrames = 24;
     uint32_t presented = 0;
     WalkPlayer routePlayer{};
@@ -1461,8 +1477,13 @@ int main(int argc, char** argv)
         auto gpuTime = scene->ReadTime(2 * frameIndex, sampledMode);
         if (frameLimit && presented >= warmupFrames + maxFrameCountInFlight && gpuTime)
             recordSample(presented - maxFrameCountInFlight, *gpuTime);
+        if (toggleGraph)
+        {
+            toggleGraph = false;
+            controls.showGraph = !controls.showGraph;
+        }
         const bool drawUi = debugMenuAvailable &&
-            (debugMenuOpen || controls.showFps || controls.compare);
+            (debugMenuOpen || controls.showFps || controls.compare || controls.showGraph);
         if (drawUi)
             debugMenu.BeginFrame(extent);
         if (debugMenuOpen)
@@ -1545,6 +1566,7 @@ int main(int argc, char** argv)
         // Do not display a full-width or reduced-resolution sample on a new grid.
         if (wasComparing != compare || lastGrid.width != traceExtent.width || lastGrid.height != traceExtent.height)
         {
+            resetHistory();
             scene->InvalidateTimings();
             gpuTime.reset();
             wasComparing = compare;
@@ -1554,7 +1576,23 @@ int main(int argc, char** argv)
         if (frameLimit && presented >= warmupFrames + maxFrameCountInFlight && rightTime)
             rightSamples.push_back(*rightTime);
 
-        if (drawUi && compare)
+        if (graphEnabled != controls.showGraph || graphLeft != controls.renderer || (compare && graphRight != controls.other))
+        {
+            resetHistory();
+            graphEnabled = controls.showGraph;
+            graphLeft = controls.renderer;
+            graphRight = controls.other;
+        }
+        if (drawUi && graphEnabled)
+        {
+            // This slot's fence has signaled. Match the timestamp queries to
+            // the interval saved when this same submission was presented.
+            const auto& sample = presentations[frameIndex];
+            if (sample.intervalMs > 0)
+                history.Record(sample.time, sample.intervalMs, gpuTime, rightTime);
+            debugMenu.DrawGraphs(history, controls, compare, extent, traceExtent);
+        }
+        else if (drawUi && compare)
             debugMenu.DrawComparison(controls, panelExtent, traceExtent, gpuTime, rightTime, fps);
         else if (drawUi && controls.showFps)
             debugMenu.DrawFps(fps);
@@ -1844,6 +1882,7 @@ int main(int argc, char** argv)
             break;
         }
 
+        const uint32_t submittedSlot = frameIndex;
         frameIndex = (frameIndex + 1) % maxFrameCountInFlight;
 
         VkPresentInfoKHR presentInfo{
@@ -1863,6 +1902,12 @@ int main(int argc, char** argv)
             ++presented;
             ++fpsFrames;
             const double now = glfwGetTime();
+            if (graphEnabled)
+            {
+                if (previousPresent > 0)
+                    presentations[submittedSlot] = {now, 1000.0 * (now - previousPresent)};
+                previousPresent = now;
+            }
             const double elapsed = now - fpsStart;
             // Keep the display stable and count only successful presentations.
             if (elapsed >= 0.25)

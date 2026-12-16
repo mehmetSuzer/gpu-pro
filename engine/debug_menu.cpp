@@ -149,6 +149,153 @@ void DebugMenuControls::NormalizeComparison(bool software, bool hardware)
     compare = other != renderer;
 }
 
+namespace
+{
+constexpr ImU32 mint = IM_COL32(92, 238, 183, 255);
+constexpr ImU32 amber = IM_COL32(255, 183, 92, 255);
+constexpr ImU32 muted = IM_COL32(172, 189, 213, 255);
+constexpr ImU32 grid = IM_COL32(178, 205, 235, 32);
+
+void DrawSeries(ImDrawList* draw, ImVec2 origin, float width, float height, ImU32 color,
+    const std::array<float, FrameHistory::capacity>& values)
+{
+    // Each trace starts at zero and scales to its own maximum over the window.
+    const float top = *std::max_element(values.begin(), values.end());
+    const float bottom = origin.y + height;
+    draw->AddLine({origin.x, bottom}, {origin.x + width, bottom}, grid);
+    for (int i = 0; i <= 5; ++i)
+    {
+        const float x = origin.x + width * i / 5.f;
+        draw->AddLine({x, origin.y}, {x, bottom}, grid);
+    }
+    if (top <= 0) return;
+
+    std::array<ImVec2, FrameHistory::capacity> points;
+    int count = 0;
+    ImVec2 peak;
+    for (int i = 0; i < FrameHistory::capacity; ++i)
+    {
+        // At less than 20 FPS a single frame can span several buckets.
+        // Join actual measurements at their original positions on the time axis.
+        if (values[i] <= 0) continue;
+        const float x = origin.x + width * i / (FrameHistory::capacity - 1);
+        const float y = bottom - (height - 2) * values[i] / top;
+        if (count)
+        {
+            const auto prev = points[count - 1];
+            draw->AddQuadFilled(prev, {x, y}, {x, bottom}, {prev.x, bottom},
+                (color & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 29));
+        }
+        points[count++] = {x, y};
+        if (values[i] == top) peak = {x, y};
+    }
+    if (count > 1)
+        draw->AddPolyline(points.data(), count, color, ImDrawFlags_None, 1.6f);
+    draw->AddCircleFilled(points[count - 1], 2.2f, color);
+    if (color == amber)
+    {
+        draw->AddCircleFilled(peak, 3.5f, amber);
+        draw->AddCircleFilled(peak, 1.6f, IM_COL32_WHITE);
+    }
+}
+
+void DrawHistory(ImDrawList* draw, const FrameHistory& history, FrameHistory::Channel channel,
+    ImVec2 pos, float width, float height, const char* title, VkExtent2D extent)
+{
+    const bool gpu = channel != FrameHistory::Presented;
+    std::array<float, FrameHistory::capacity> fps{}, peaks{};
+    FrameHistory::Sample all, recent;
+    for (int i = 0; i < FrameHistory::capacity; ++i)
+    {
+        const auto sample = history.At(channel, i);
+        all.Merge(sample);
+        if (i >= FrameHistory::capacity - FrameHistory::ticksPerSecond / 4) recent.Merge(sample);
+        fps[i] = float(sample.Fps());
+        peaks[i] = float(sample.peak);
+    }
+
+    draw->PushClipRect(pos, {pos.x + width, pos.y + height}, true);
+    draw->AddRectFilled(pos, {pos.x + width, pos.y + height}, IM_COL32(10, 17, 29, 248), 7);
+    const float left = pos.x + 12, right = pos.x + width - 12;
+    const float line = ImGui::GetTextLineHeight();
+    const float row = (height - 2 * line - 32) / 2;
+    const float chartX = left + 96.f;
+    const float y = pos.y + line + 16;
+    char text[96];
+    const auto alignRight = [&](float top, ImU32 color) {
+        draw->AddText({right - ImGui::CalcTextSize(text).x, top}, color, text);
+    };
+    std::snprintf(text, sizeof(text), "%s%ux%u", gpu ? "GPU pass only  " : "", extent.width, extent.height);
+    if (gpu && ImGui::CalcTextSize(title).x + ImGui::CalcTextSize(text).x > width - 60)
+        std::snprintf(text, sizeof(text), "GPU only");
+    const float endTitle = right - ImGui::CalcTextSize(text).x - 6;
+    draw->AddCircleFilled({left + 3, pos.y + 9 + line * .5f}, 3, gpu ? IM_COL32(116, 178, 255, 255) : mint);
+    if (endTitle > left + 14)
+    {
+        draw->PushClipRect({left, pos.y}, {endTitle, y}, true);
+        draw->AddText({left + 13, pos.y + 9}, IM_COL32_WHITE, title);
+        draw->PopClipRect();
+    }
+    alignRight(pos.y + 9, muted);
+
+    const float chartWidth = right - chartX;
+    if (all.count)
+    {
+        std::snprintf(text, sizeof(text), gpu ? "%.0f FPS est." : "%.1f FPS", recent.Fps());
+        draw->AddText({left, y + (row - line) * .5f}, mint, text);
+        std::snprintf(text, sizeof(text), "%.2f ms", recent.Milliseconds());
+        draw->AddText({left, y + row + (row - line) * .5f}, amber, text);
+        DrawSeries(draw, {chartX, y}, chartWidth, row - 5, mint, fps);
+        DrawSeries(draw, {chartX, y + row}, chartWidth, row - 5, amber, peaks);
+        const float footer = pos.y + height - line - 9;
+        std::snprintf(text, sizeof(text), "10s avg  %.1f FPS", all.Fps());
+        draw->AddText({left, footer}, muted, text);
+        if (width >= 380)
+        {
+            std::snprintf(text, sizeof(text), "Max  %.0f FPS", *std::max_element(fps.begin(), fps.end()));
+            draw->AddText({pos.x + (width - ImGui::CalcTextSize(text).x) * .5f, footer}, mint, text);
+        }
+        std::snprintf(text, sizeof(text), "Peak  %.2f ms", all.peak);
+        if (width > 270) alignRight(footer, amber);
+
+    }
+    else
+        draw->AddText({left, y + row * .5f}, muted, gpu ? "Waiting for GPU timing" : "Collecting frames...");
+    draw->PopClipRect();
+}
+}
+
+void DebugMenu::DrawGraphs(const FrameHistory& history, const DebugMenuControls& controls,
+    bool compare, VkExtent2D extent, VkExtent2D trace)
+{
+    auto* draw = ImGui::GetBackgroundDrawList();
+    const auto size = ImGui::GetIO().DisplaySize;
+    const float half = size.x * .5f;
+    const float width = std::min(420.f, (compare ? half : size.x) - 16.f);
+    const float height = 2 * ImGui::GetTextLineHeight() + 94;
+    if (width < 180 || size.y < height + 16)
+        return;
+
+    if (!compare)
+    {
+        DrawHistory(draw, history, FrameHistory::Presented, {size.x - width - 8, 8}, width, height,
+            rendererNames[int(controls.renderer)], extent);
+        return;
+    }
+    draw->AddLine({half, 0}, {half, size.y}, IM_COL32(235, 239, 248, 180));
+    for (int i = 0; i < 2; ++i)
+    {
+        const auto mode = i ? controls.other : controls.renderer;
+        const VkExtent2D panel{(extent.width + i) / 2, extent.height};
+        DrawHistory(draw, history, i ? FrameHistory::Right : FrameHistory::Left,
+            {i * half + (half - width) * .5f, 8}, width, height, rendererNames[int(mode)],
+            mode == Renderer::Raster ? panel : trace);
+    }
+    if (size.y >= 2 * height + 24)
+        DrawHistory(draw, history, FrameHistory::Presented, {half - width * .5f, size.y - height - 8},
+            width, height, "Combined (presented)", extent);
+}
+
 void DebugMenu::DrawComparison(const DebugMenuControls& controls, VkExtent2D panel, VkExtent2D trace,
     std::optional<double> left, std::optional<double> right, double fps)
 {
@@ -251,6 +398,8 @@ bool DebugMenu::Build(const DebugMenuInfo& info, DebugMenuControls& controls)
         if (controls.compare || controls.renderer != Renderer::Raster)
             ImGui::Checkbox("Shadows", &controls.shadows);
         ImGui::Checkbox("Show FPS", &controls.showFps);
+        ImGui::SameLine();
+        ImGui::Checkbox("FPS graph (F2)", &controls.showGraph);
         ImGui::TextUnformatted(info.gpuName);
         ImGui::Text("%u x %u  |  %.2f ms/frame", info.extent.width, info.extent.height, info.frameMilliseconds);
 

@@ -49,6 +49,7 @@ add_executable(${PROJECT_NAME}
     engine/camera.hpp
     engine/camera.cpp
     engine/debug_menu.cpp
+    engine/frame_history.hpp
     engine/debug_menu.hpp
     engine/error.hpp
     engine/error.cpp
@@ -181,4 +182,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/walk.cpp")
     target_include_directories(walk-tests PRIVATE engine)
     target_link_libraries(walk-tests PRIVATE glm::glm Vulkan::Headers)
     target_compile_definitions(walk-tests PRIVATE MODELS_DIR="${CMAKE_SOURCE_DIR}/models")
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/comparison.cpp")
+    add_executable(comparison-tests EXCLUDE_FROM_ALL tests/comparison.cpp engine/debug_menu.cpp)
+    target_include_directories(comparison-tests PRIVATE engine "${VMA_INCLUDE_DIR}")
+    target_link_libraries(comparison-tests PRIVATE gpu-pro-imgui glfw Vulkan::Vulkan glm::glm)
+    target_compile_definitions(comparison-tests PRIVATE MODELS_DIR="${CMAKE_SOURCE_DIR}/models")
 endif()

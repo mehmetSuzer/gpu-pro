@@ -5,6 +5,7 @@
 #include <glm/vec3.hpp>
 #include <vulkan/vulkan.h>
 
+#include "frame_history.hpp"
 #include "render_scene.hpp"
 #include "walk.hpp"
 #include <array>
@@ -45,6 +46,7 @@ struct DebugMenuControls
     void NormalizeComparison(bool software, bool hardware);
     bool animate = false;
     bool showFps = true;
+    bool showGraph = false;
     const WalkPreset* walk = nullptr;
     const WalkPreset* pendingWalk = nullptr;
     bool thirdPerson = true;
@@ -79,6 +81,8 @@ public:
     void SetOpen(bool open);
     void BeginFrame(VkExtent2D extent);
     void DrawFps(double fps);
+    void DrawGraphs(const FrameHistory& history, const DebugMenuControls& controls,
+        bool compare, VkExtent2D extent, VkExtent2D trace);
     void DrawComparison(const DebugMenuControls& controls, VkExtent2D panel, VkExtent2D trace,
         std::optional<double> left, std::optional<double> right, double fps);
     bool Build(const DebugMenuInfo& info, DebugMenuControls& controls);
