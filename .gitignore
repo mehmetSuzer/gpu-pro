@@ -17,3 +17,13 @@ TODO.txt
 NOTES.txt
 /old
 
+
+# Keep local checks and extra downloaded scenes out of this branch.
+/tests/
+/models/*
+!/models/Sponza/
+!/models/breakfast_room/
+!/models/sibenik/
+# Wavefront meshes, even on systems that ignore MSVC .obj files.
+!/models/breakfast_room/breakfast_room.obj
+!/models/sibenik/sibenik.obj

@@ -19,7 +19,8 @@ struct Transform
 
     inline glm::mat3 GetNormalMatrix() const noexcept
     {
-        return glm::mat3_cast(rotation) * glm::diagonal3x3(-scale);
+        // Inverse transpose of the model matrix's upper 3x3 (R * S): (R * S)^-T = R * S^-1.
+        return glm::mat3_cast(rotation) * glm::diagonal3x3(1.0f / scale);
     }
 };
 

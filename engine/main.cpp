@@ -1,29 +1,30 @@
 
+#include <algorithm>
+#include <charconv>
+#include <cstring>
+#include <format>
+#include <string>
+#include <memory>
+#include <optional>
+#include <string_view>
 #include <vector>
-#include <fstream>
 
 #include <vulkan/vulkan.h>
 #include <GLFW/glfw3.h>
 #include <glm/glm.hpp>
 
 #define VMA_IMPLEMENTATION
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
-#include <ktx.h>
-#include <ktxvulkan.h>
-
-#define TINYOBJLOADER_IMPLEMENTATION
-#include "tiny_obj_loader.h"
-
-// TODO: Obj files are not good enough, using a different file format is a better choice.
-// #define CGLTF_IMPLEMENTATION
-// #include "cgltf.h"
+#undef VMA_IMPLEMENTATION
 
 #include "log.hpp"
 #include "error.hpp"
 #include "vertex.hpp"
 #include "camera.hpp"
+#include "debug_menu.hpp"
 #include "transform.hpp"
+#include "ray_tracing.hpp"
 
 #define UNUSED(x) (void(x))
 
@@ -41,8 +42,7 @@ constexpr uint32_t vulkanAPIMinor = 4;
 
 constexpr uint32_t queueFamilyIndexNotFound = UINT32_MAX;
 
-const std::vector<const char*> requiredDeviceExtensions = {
-    VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+constexpr std::array rayTracingExtensions{
     VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
     VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
     VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
@@ -68,20 +68,11 @@ VkFormat depthFormat = VK_FORMAT_UNDEFINED;
 VkImage depthImage = VK_NULL_HANDLE;
 VkImageView depthImageView = VK_NULL_HANDLE;
 VmaAllocation depthImageAllocation = VMA_NULL;
-VmaAllocationInfo depthImageAllocationInfo{};
 std::vector<VkSemaphore> renderCompleteSemaphores{};
 uint32_t imageIndex = 0;
 bool updateSwapchain = false;
 
 // ------------------------------------------------------------ MESH --------------------------------------------------------------- //
-
-VkBuffer meshBuffer = VK_NULL_HANDLE;
-VmaAllocation meshAllocation = nullptr;
-VmaAllocationInfo meshAllocationInfo{};
-uint32_t meshVertexCount = 0;
-uint32_t meshIndexCount = 0;
-
-// ------------------------------------------------------------ TRANSFORM --------------------------------------------------------------- //
 
 Transform transform{
     .position = glm::vec3(0.0f, 0.0f, 0.0f),
@@ -112,44 +103,27 @@ struct ShaderData
     glm::mat3 normalMatrix;
     glm::vec3 lightPosition;
 };
+struct FrameUniforms
+{
+    ShaderData raster;
+    alignas(16) WalkData walk;
+};
 ShaderData shaderData;
-
-struct ShaderDataBuffer
-{
-    VmaAllocation allocation = VK_NULL_HANDLE;
-    VmaAllocationInfo allocationInfo{};
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceAddress deviceAddress{};
-};
-std::array<ShaderDataBuffer, maxFrameCountInFlight> shaderDataBuffers;
-
-// ------------------------------------------------------------ SHADER --------------------------------------------------------------- //
-
-VkShaderModule shaderModule = VK_NULL_HANDLE;
-
-// ------------------------------------------------------------ GRAPHICS PIPELINE --------------------------------------------------------------- //
-
-VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-VkPipeline pipeline = VK_NULL_HANDLE;
-
-// ------------------------------------------------------------ TEXTURE --------------------------------------------------------------- //
-
-struct Texture
-{
-	VmaAllocation allocation = VK_NULL_HANDLE;
-	VkImage image = VK_NULL_HANDLE;
-	VkImageView view = VK_NULL_HANDLE;
-	VkSampler sampler = VK_NULL_HANDLE;
-};
-Texture texture;
-
-VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-VkDescriptorSetLayout descriptorSetLayout = VK_NULL_HANDLE;
-VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
 
 // ------------------------------------------------------------ CAMERA --------------------------------------------------------------- //
 
-Camera camera(glm::vec3(0.0f, 0.0f, 6.0f), glm::identity<glm::quat>(), glm::radians(45.0f), 0.1f, 100.0f);
+const Camera initialCamera(glm::vec3(0.0f, 0.0f, 6.0f), glm::identity<glm::quat>(), glm::radians(45.0f), 0.1f, 100.0f);
+Camera camera = initialCamera;
+bool resetCameraCursor = true;
+bool debugMenuOpen = false;
+bool toggleSoftware = false;
+bool toggleComparison = false;
+bool toggleGraph = false;
+bool toggleCamera = false;
+bool jumpRequested = false;
+bool fixedCamera = false;
+constexpr float cursorSensitivity = 0.001f;
+constexpr float zoomSensitivity = 0.1f;
 
 // ------------------------------------------------------------ GLFW CALLBACKS --------------------------------------------------------------- //
 
@@ -192,26 +166,66 @@ static void FramebufferSizeCallback(GLFWwindow* w, int width, int height) noexce
     updateSwapchain = true;
 }
 
+static void SetDebugMenuOpen(GLFWwindow* w, bool open)
+{
+    debugMenuOpen = open;
+    auto* debugMenu = static_cast<DebugMenu*>(glfwGetWindowUserPointer(w));
+    debugMenu->SetOpen(open);
+    resetCameraCursor = true;
+    glfwSetInputMode(w, GLFW_CURSOR, (open || fixedCamera) ? GLFW_CURSOR_NORMAL : GLFW_CURSOR_DISABLED);
+}
+
+static void KeyCallback(GLFWwindow* w, int key, int, int action, int)
+{
+    if (action != GLFW_PRESS)
+        return;
+
+    if (key == GLFW_KEY_F1 && glfwGetWindowUserPointer(w) != nullptr)
+        SetDebugMenuOpen(w, !debugMenuOpen);
+    else if (key == GLFW_KEY_F2)
+        toggleGraph = true;
+    else if (key == GLFW_KEY_R && !debugMenuOpen)
+        toggleSoftware = true;
+    else if (key == GLFW_KEY_C && !debugMenuOpen)
+        toggleComparison = true;
+    else if (key == GLFW_KEY_V && !debugMenuOpen)
+        toggleCamera = true;
+    else if (key == GLFW_KEY_SPACE && !debugMenuOpen && !fixedCamera)
+        jumpRequested = true;
+    else if (key == GLFW_KEY_ESCAPE)
+    {
+        if (debugMenuOpen)
+            SetDebugMenuOpen(w, false);
+        else
+            glfwSetWindowShouldClose(w, GLFW_TRUE);
+    }
+}
+
 void ScrollCallback(GLFWwindow* w, double xOffset, double yOffset) noexcept
 {
     UNUSED(w);
     UNUSED(xOffset);
-    constexpr float mouseSensitivity = 0.1f;
-    camera.Zoom(static_cast<float>(yOffset), mouseSensitivity);
+    if (debugMenuOpen || fixedCamera)
+        return;
+
+    camera.Zoom(static_cast<float>(yOffset), zoomSensitivity);
 }
 
 void CursorPositionCallback(GLFWwindow* w, double xPosition, double yPosition) noexcept
 {
     UNUSED(w);
-    static bool isFirstMove = true;
+    if (debugMenuOpen || fixedCamera)
+        return;
+
     static double xLastPosition = 0.0;
     static double yLastPosition = 0.0;
 
-    if (isFirstMove)
+    if (resetCameraCursor)
     {
         xLastPosition = xPosition;
         yLastPosition = yPosition;
-        isFirstMove = false;
+        resetCameraCursor = false;
+        return;
     }
 
     const double dx = xPosition - xLastPosition;
@@ -220,7 +234,6 @@ void CursorPositionCallback(GLFWwindow* w, double xPosition, double yPosition) n
     xLastPosition = xPosition;
     yLastPosition = yPosition;
 
-    constexpr float cursorSensitivity = 0.001f;
     camera.Rotate(static_cast<float>(dx), static_cast<float>(dy), cursorSensitivity);
 }
 
@@ -355,7 +368,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugUtilsMessengerCallback(
     if (messageTypes & VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)             { typeNames += "performance ";            }
     if (messageTypes & VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT)  { typeNames += "device-address-binding "; }
 
-    switch (messageSeverity) 
+    switch (messageSeverity)
     {
         case VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT: Log::Verbose("VULKAN", "{}-> {}", typeNames, callbackData->pMessage); break;
         case VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT:    Log::Info("VULKAN", "{}-> {}", typeNames, callbackData->pMessage);    break;
@@ -396,7 +409,8 @@ static uint32_t GetQueueFamilyIndex(VkPhysicalDevice queriedPhysicalDevice, VkQu
     return queueFamilyIndexNotFound;
 }
 
-static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalDevice, VkQueueFlags queriedQueueFlags, uint32_t& queueFamilyIndexOut) noexcept
+static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalDevice, VkQueueFlags queriedQueueFlags,
+    const std::vector<const char*>& requiredDeviceExtensions, bool useRayTracing, uint32_t& queueFamilyIndexOut) noexcept
 {
     VkPhysicalDeviceProperties2 physicalDeviceProperties{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -429,13 +443,9 @@ static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalD
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
         .pNext = &physicalDeviceAccelerationStructureFeatures,
     };
-    VkPhysicalDeviceVulkan14Features physicalDeviceVulkan14Features{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
-        .pNext = &physicalDeviceRayTracingPipelineFeatures,
-    };
     VkPhysicalDeviceVulkan13Features physicalDeviceVulkan13Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .pNext = &physicalDeviceVulkan14Features,
+        .pNext = useRayTracing ? &physicalDeviceRayTracingPipelineFeatures : nullptr,
     };
     VkPhysicalDeviceVulkan12Features physicalDeviceVulkan12Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -443,20 +453,25 @@ static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalD
     };
     VkPhysicalDeviceVulkan11Features physicalDeviceVulkan11Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
-        .pNext = &physicalDeviceVulkan11Features,
+        .pNext = &physicalDeviceVulkan12Features,
     };
     VkPhysicalDeviceFeatures2 physicalDeviceVulkan10Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = &physicalDeviceVulkan12Features,
+        .pNext = &physicalDeviceVulkan11Features,
     };
     vkGetPhysicalDeviceFeatures2(queriedPhysicalDevice, &physicalDeviceVulkan10Features);
 
-    if (!physicalDeviceAccelerationStructureFeatures.accelerationStructure)
+    if (useRayTracing && !physicalDeviceVulkan11Features.shaderDrawParameters)
+    {
+        Log::Verbose("VULKAN", "{} does not support shader draw parameters", physicalDeviceProperties.properties.deviceName);
+        return false;
+    }
+    if (useRayTracing && !physicalDeviceAccelerationStructureFeatures.accelerationStructure)
     {
         Log::Verbose("VULKAN", "{} does not support acceleration structure", physicalDeviceProperties.properties.deviceName);
         return false;
     }
-    if (!physicalDeviceRayTracingPipelineFeatures.rayTracingPipeline)
+    if (useRayTracing && !physicalDeviceRayTracingPipelineFeatures.rayTracingPipeline)
     {
         Log::Verbose("VULKAN", "{} does not support ray tracing pipeline", physicalDeviceProperties.properties.deviceName);
         return false;
@@ -481,11 +496,6 @@ static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalD
         Log::Verbose("VULKAN", "{} does not support shader sampled image array non-uniform indexing", physicalDeviceProperties.properties.deviceName);
         return false;
     }
-    if (!physicalDeviceVulkan12Features.descriptorBindingVariableDescriptorCount)
-    {
-        Log::Verbose("VULKAN", "{} does not support descriptor binding variable descriptor count", physicalDeviceProperties.properties.deviceName);
-        return false;
-    }
     if (!physicalDeviceVulkan12Features.runtimeDescriptorArray)
     {
         Log::Verbose("VULKAN", "{} does not support runtime descriptor array", physicalDeviceProperties.properties.deviceName);
@@ -506,42 +516,176 @@ static bool DoesPhysicalDeviceMeetRequirements(VkPhysicalDevice queriedPhysicalD
         Log::Verbose("VULKAN", "{} does not support sampler anisotropy", physicalDeviceProperties.properties.deviceName);
         return false;
     }
-   
+
     queueFamilyIndexOut = queueIndex;
     Log::Verbose("VULKAN", "{} supports all required features", physicalDeviceProperties.properties.deviceName);
 
     return true;
 }
 
-// ------------------------------------------------------------ SHADER HELPER FUNCTIONS --------------------------------------------------------------- //
+// ------------------------------------------------------------ SWAPCHAIN HELPERS --------------------------------------------------------------- //
 
-static std::vector<char> ReadShaderFile(const std::string& path) noexcept
+static VkExtent2D GetSurfaceExtent(const VkSurfaceCapabilitiesKHR& caps)
 {
-    std::vector<char> shaderCode;
+    if (caps.currentExtent.width != UINT32_MAX && caps.currentExtent.height != UINT32_MAX)
+        return caps.currentExtent;
 
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-
-    if (!file.is_open())
-    {
-        Log::Error("FILEREAD", "failed to open {}", path);
-        return shaderCode; 
-    }
-
-    std::streamsize fileSize = file.tellg();
-    file.seekg(0, std::ios::beg);
-    shaderCode.resize(static_cast<size_t>(fileSize));
-
-    if (!file.read(shaderCode.data(), fileSize))
-    {
-        Log::Error("FILEREAD", "failed to read content of {}", path);
-        return shaderCode;
-    }
-    return shaderCode;
+    return {std::clamp(windowWidth, caps.minImageExtent.width, caps.maxImageExtent.width),
+            std::clamp(windowHeight, caps.minImageExtent.height, caps.maxImageExtent.height)};
 }
 
-int main()
+static uint32_t GetSwapchainMinImageCount(const VkSurfaceCapabilitiesKHR& caps)
 {
-    // -------------------------------------------------- PLATFORM INITIALISATION -------------------------------------------------- // 
+    constexpr uint32_t preferredImageCount = 3;
+    const uint32_t imageCount = std::max(caps.minImageCount, preferredImageCount);
+    return caps.maxImageCount ? std::min(imageCount, caps.maxImageCount) : imageCount;
+}
+
+static void DestroySwapchainAttachments()
+{
+    for (VkSemaphore semaphore : renderCompleteSemaphores)
+        vkDestroySemaphore(device, semaphore, nullptr);
+    for (VkImageView imageView : imageViews)
+        vkDestroyImageView(device, imageView, nullptr);
+    renderCompleteSemaphores.clear();
+    imageViews.clear();
+    images.clear();
+
+    vkDestroyImageView(device, depthImageView, nullptr);
+    if (depthImage)
+        vmaDestroyImage(allocator, depthImage, depthImageAllocation);
+    depthImageView = VK_NULL_HANDLE;
+    depthImage = VK_NULL_HANDLE;
+    depthImageAllocation = VK_NULL_HANDLE;
+}
+
+static bool CreateSwapchainAttachments()
+{
+    uint32_t imageCount = 0;
+    if (vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr)) != VK_SUCCESS || !imageCount)
+        return false;
+    images.resize(imageCount);
+    if (vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data())) != VK_SUCCESS)
+        return false;
+    images.resize(imageCount);
+    imageViews.resize(imageCount);
+    renderCompleteSemaphores.resize(imageCount);
+    const VkSemaphoreCreateInfo semaphoreInfo{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkImageViewCreateInfo viewInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = surfaceFormat.format,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    for (uint32_t i = 0; i < imageCount; ++i)
+    {
+        viewInfo.image = images[i];
+        if (vkCheckErrors(vkCreateImageView(device, &viewInfo, nullptr, &imageViews[i])) != VK_SUCCESS ||
+            vkCheckErrors(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &renderCompleteSemaphores[i])) != VK_SUCCESS)
+            return false;
+    }
+
+    const VkImageCreateInfo depthInfo{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = depthFormat,
+        .extent = {extent.width, extent.height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+    };
+    const VmaAllocationCreateInfo depthMemory{.usage = VMA_MEMORY_USAGE_AUTO};
+    if (vkCheckErrors(vmaCreateImage(allocator, &depthInfo, &depthMemory, &depthImage, &depthImageAllocation, nullptr)) != VK_SUCCESS)
+        return false;
+
+    viewInfo.image = depthImage;
+    viewInfo.format = depthFormat;
+    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    return vkCheckErrors(vkCreateImageView(device, &viewInfo, nullptr, &depthImageView)) == VK_SUCCESS;
+}
+
+int main(int argc, char** argv)
+{
+    DebugMenuControls controls;
+    std::string scenePath;
+    uint32_t frameLimit = 0;
+    bool showMenu = false;
+    bool walkProfile = false;
+    bool bruteForce = false;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string_view arg = argv[i];
+        if (arg.starts_with("--renderer=") || arg.starts_with("--compare="))
+        {
+            const bool compare = arg.starts_with("--compare=");
+            const auto name = arg.substr(arg.find('=') + 1);
+            Renderer& mode = compare ? controls.other : controls.renderer;
+            if (name == "raster") mode = Renderer::Raster;
+            else if (name == "software-rt") mode = Renderer::Software;
+            else if (name == "vulkan-rt") mode = Renderer::Hardware;
+            else if (name == "brute-force") mode = Renderer::Brute;
+            else
+            {
+                Log::Error("MAIN", "Unknown renderer {}", name);
+                return -1;
+            }
+            if (compare) controls.compare = true;
+        }
+        else if (arg.starts_with("--walk="))
+        {
+            for (const auto& preset : walkPresets)
+                if (arg.substr(7) == preset.id) controls.walk = &preset;
+            if (!controls.walk || !scenePath.empty()) return -1;
+            scenePath = controls.walk->path;
+        }
+        else if (arg == "--first-person") controls.thirdPerson = false;
+        else if (arg == "--walk-profile") walkProfile = true;
+        else if (arg == "--no-reflections") controls.reflections = false;
+        else if (arg == "--no-mirror") controls.mirror = false;
+        else if (arg == "--no-puddles") controls.puddles = false;
+        else if (arg == "--animate") controls.animate = true;
+        else if (arg == "--brute-force") bruteForce = true;
+        else if (arg == "--fps-graph") controls.showGraph = true;
+        else if (arg == "--no-fps") controls.showFps = false;
+        else if (arg == "--menu") showMenu = true;
+        else if (arg.starts_with("--frames="))
+        {
+            const auto end = arg.data() + arg.size();
+            auto parsed = std::from_chars(arg.data() + 9, end, frameLimit);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !frameLimit)
+            {
+                Log::Error("MAIN", "expected a positive frame count");
+                return -1;
+            }
+        }
+        else if (!arg.starts_with("-") && scenePath.empty()) scenePath = arg;
+        else
+        {
+            Log::Error("MAIN", "Usage: gpu-pro [scene|--walk=sponza|sibenik|breakfast] [--first-person] [--no-mirror] [--no-puddles] [--renderer=raster|software-rt|vulkan-rt|brute-force] [--compare=MODE] [--walk-profile] [--no-reflections] [--menu] [--no-fps] [--fps-graph] [--animate] [--brute-force] [--frames=N]");
+            return -1;
+        }
+    }
+    if (bruteForce) controls.renderer = Renderer::Brute;
+    if (controls.compare && controls.renderer == controls.other)
+    {
+        Log::Error("MAIN", "Choose two different renderers for comparison");
+        return -1;
+    }
+    if (walkProfile && (!controls.walk || !frameLimit))
+    {
+        Log::Error("MAIN", "--walk-profile requires --walk and --frames");
+        return -1;
+    }
+    fixedCamera = frameLimit != 0;
+    if (scenePath.empty()) scenePath = ASSETS_DIR "/suzanne.obj";
+    std::vector<const char*> requiredDeviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    auto tracingExtensions = requiredDeviceExtensions;
+    tracingExtensions.insert(tracingExtensions.end(), rayTracingExtensions.begin(), rayTracingExtensions.end());
+    const bool requireHardware = controls.Uses(Renderer::Hardware);
+
+    // -------------------------------------------------- PLATFORM INITIALISATION -------------------------------------------------- //
 
     if (glfwInit() != GLFW_TRUE)
     {
@@ -559,13 +703,13 @@ int main()
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);                // Allows the user to resize the window by dragging its edges/corners.
     glfwWindowHint(GLFW_VISIBLE, GLFW_TRUE);                  // Controls whether the window is shown immediately after creation.
     glfwWindowHint(GLFW_DECORATED, GLFW_TRUE);                // Toggles OS window decorations (title bar, borders, close/minimise buttons).
-    glfwWindowHint(GLFW_FOCUSED, GLFW_TRUE);                  // Requests that the window receives input focus when created.
+    glfwWindowHint(GLFW_FOCUSED, !fixedCamera);                  // Requests that the window receives input focus when created.
     glfwWindowHint(GLFW_AUTO_ICONIFY, GLFW_TRUE);             // Automatically minimises (iconifies) the window when it loses focus in fullscreen mode.
     glfwWindowHint(GLFW_FLOATING, GLFW_FALSE);                // Makes the window “always on top”.
     glfwWindowHint(GLFW_MAXIMIZED, GLFW_FALSE);               // Controls whether the window starts maximised.
     glfwWindowHint(GLFW_CENTER_CURSOR, GLFW_FALSE);           // Centers the mouse cursor in the window when it is created or shown.
     glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_FALSE); // Requests an alpha-capable framebuffer that allows window transparency.
-    glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_TRUE);            // Gives the window focus when it is shown via glfwShowWindow().
+    glfwWindowHint(GLFW_FOCUS_ON_SHOW, !fixedCamera);            // Gives the window focus when it is shown via glfwShowWindow().
     glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_FALSE);        // Automatically scales the window size based on monitor DPI.
     glfwWindowHint(GLFW_REFRESH_RATE, GLFW_DONT_CARE);        // Let the OS choose the best refresh rate.
 
@@ -579,23 +723,23 @@ int main()
     Log::Info("GLFW", "version {}.{}.{}", glfwMajor, glfwMinor, glfwRevision);
 
     const int platform = glfwGetPlatform();
-    const char* platformName = 
-        (platform == GLFW_PLATFORM_WIN32  ) ? "Win32"   : 
-        (platform == GLFW_PLATFORM_COCOA  ) ? "Cocoa"   : 
-        (platform == GLFW_PLATFORM_WAYLAND) ? "Wayland" : 
-        (platform == GLFW_PLATFORM_X11    ) ? "X11"     : 
+    const char* platformName =
+        (platform == GLFW_PLATFORM_WIN32  ) ? "Win32"   :
+        (platform == GLFW_PLATFORM_COCOA  ) ? "Cocoa"   :
+        (platform == GLFW_PLATFORM_WAYLAND) ? "Wayland" :
+        (platform == GLFW_PLATFORM_X11    ) ? "X11"     :
         (platform == GLFW_PLATFORM_NULL   ) ? "Null"    : "unknown";
     Log::Info("GLFW", "windowing system is {}", platformName);
 
     GLFWmonitor* primaryMonitor = glfwGetPrimaryMonitor();
     const char* monitorName = glfwGetMonitorName(primaryMonitor);
-    Log::Info("GLFW", "monitor {} is detected", monitorName);    
+    Log::Info("GLFW", "monitor {} is detected", monitorName);
 
     const GLFWvidmode* videoMode = glfwGetVideoMode(primaryMonitor);
     Log::Info("GLFW", "monitor video mode {}x{} {} Hz", videoMode->width, videoMode->height, videoMode->refreshRate);
     Log::Info("GLFW", "initialised");
 
-    // -------------------------------------------------- WINDOW INITIALISATION -------------------------------------------------- // 
+    // -------------------------------------------------- WINDOW INITIALISATION -------------------------------------------------- //
 
     window = glfwCreateWindow(static_cast<int>(windowWidth), static_cast<int>(windowHeight), "GPU-Pro Project", nullptr, nullptr);
     if (window == nullptr)
@@ -604,15 +748,19 @@ int main()
         return -1;
     }
 
-    glfwSetCursorPos(window, static_cast<double>(windowWidth)/2.0, static_cast<double>(windowHeight)/2.0);
-    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+    if (!fixedCamera)
+    {
+        glfwSetCursorPos(window, windowWidth / 2.0, windowHeight / 2.0);
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+    }
     glfwSetFramebufferSizeCallback(window, FramebufferSizeCallback);
+    glfwSetKeyCallback(window, KeyCallback);
     glfwSetScrollCallback(window, ScrollCallback);
     glfwSetCursorPosCallback(window, CursorPositionCallback);
-    
+
     Log::Info("WINDOW", "created");
 
-    // -------------------------------------------------- INSTANCE CREATION -------------------------------------------------- // 
+    // -------------------------------------------------- INSTANCE CREATION -------------------------------------------------- //
 
     std::vector<const char*> requiredInstanceLayers;
 
@@ -674,21 +822,21 @@ int main()
     }
     Log::Info("VULKAN", "created instance");
 
-    // -------------------------------------------------- DEBUG MESSENGER CREATION -------------------------------------------------- // 
+    // -------------------------------------------------- DEBUG MESSENGER CREATION -------------------------------------------------- //
 
 #ifndef NDEBUG
-    const VkDebugUtilsMessageSeverityFlagsEXT debugUtilsMessageSeverityFlags = 
+    const VkDebugUtilsMessageSeverityFlagsEXT debugUtilsMessageSeverityFlags =
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT    |
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
 
-    const VkDebugUtilsMessageTypeFlagsEXT debugUtilsMessageTypeFlags = 
+    const VkDebugUtilsMessageTypeFlagsEXT debugUtilsMessageTypeFlags =
         VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT     |
         VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT |
         VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT  |
         VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
-    
+
     const VkDebugUtilsMessengerCreateInfoEXT debugUtilsMessengerCreateInfo{
         .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
         .messageSeverity = debugUtilsMessageSeverityFlags,
@@ -696,7 +844,7 @@ int main()
         .pfnUserCallback = DebugUtilsMessengerCallback,
     };
 
-    PFN_vkCreateDebugUtilsMessengerEXT createDebugUtilsMessengerEXT = 
+    PFN_vkCreateDebugUtilsMessengerEXT createDebugUtilsMessengerEXT =
         reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
 
     if (createDebugUtilsMessengerEXT == nullptr)
@@ -713,7 +861,7 @@ int main()
     Log::Info("VULKAN", "created debug messenger");
 #endif
 
-    // -------------------------------------------------- SURFACE CREATION -------------------------------------------------- // 
+    // -------------------------------------------------- SURFACE CREATION -------------------------------------------------- //
 
     if (vkCheckErrors(glfwCreateWindowSurface(instance, window, nullptr, &surface)) != VK_SUCCESS)
     {
@@ -722,7 +870,7 @@ int main()
     }
     Log::Info("VULKAN", "created surface");
 
-    // -------------------------------------------------- PHYSICAL DEVICE SELECTION -------------------------------------------------- // 
+    // -------------------------------------------------- PHYSICAL DEVICE SELECTION -------------------------------------------------- //
 
     uint32_t physicalDeviceCount = 0;
     if (vkCheckErrors(vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, nullptr)) != VK_SUCCESS)
@@ -753,7 +901,8 @@ int main()
     for (uint32_t i = 0; i < physicalDeviceCount; ++i)
     {
         const VkQueueFlags requiredQueueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-        if (!DoesPhysicalDeviceMeetRequirements(physicalDevices[i], requiredQueueFlags, queueFamilyIndices[i]))
+        if (!DoesPhysicalDeviceMeetRequirements(physicalDevices[i], requiredQueueFlags,
+                requireHardware ? tracingExtensions : requiredDeviceExtensions, requireHardware, queueFamilyIndices[i]))
         {
             continue;
         }
@@ -773,17 +922,22 @@ int main()
     const size_t highestScoreIndex = static_cast<size_t>(std::distance(physicalDeviceScores.begin(), std::max_element(physicalDeviceScores.begin(), physicalDeviceScores.end())));
     if (physicalDeviceScores[highestScoreIndex] == 0)
     {
-        Log::Error("VULKAN", "failed to find GPUs supporting all required features");
+        Log::Error("VULKAN", "no GPU supports the requested renderer");
         return -1;
     }
-    
+
     physicalDevice = physicalDevices[highestScoreIndex];
     queueFamilyIndex = queueFamilyIndices[highestScoreIndex];
-    Log::Info("VULKAN", "selected physical device: {}", physicalDeviceProperties[highestScoreIndex].properties.deviceName);
+    const char* gpuName = physicalDeviceProperties[highestScoreIndex].properties.deviceName;
+    Log::Info("VULKAN", "selected physical device: {}", gpuName);
 
-    // -------------------------------------------------- DEVICE CREATION -------------------------------------------------- // 
+    // -------------------------------------------------- DEVICE CREATION -------------------------------------------------- //
 
     const float queuePriorities = 1.0f;
+    const bool hardwareTracing = requireHardware || DoesPhysicalDeviceMeetRequirements(physicalDevice,
+        VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, tracingExtensions, true, queueFamilyIndex);
+    if (hardwareTracing)
+        requiredDeviceExtensions = tracingExtensions;
 
     const VkDeviceQueueCreateInfo deviceQueueCreateInfo{
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -801,13 +955,9 @@ int main()
         .pNext = &physicalDeviceAccelerationStructureFeatures,
         .rayTracingPipeline = VK_TRUE,
     };
-    VkPhysicalDeviceVulkan14Features physicalDeviceVulkan14Features{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
-        .pNext = &physicalDeviceRayTracingPipelineFeatures,
-    };
     VkPhysicalDeviceVulkan13Features physicalDeviceVulkan13Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .pNext = &physicalDeviceVulkan14Features,
+        .pNext = hardwareTracing ? &physicalDeviceRayTracingPipelineFeatures : nullptr,
         .synchronization2 = VK_TRUE,
         .dynamicRendering = VK_TRUE,
     };
@@ -816,7 +966,6 @@ int main()
         .pNext = &physicalDeviceVulkan13Features,
         .descriptorIndexing = VK_TRUE,
         .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
-        .descriptorBindingVariableDescriptorCount = VK_TRUE,
         .runtimeDescriptorArray = VK_TRUE,
         .scalarBlockLayout = VK_TRUE, // required for float3x3 and float3 types in the shader code.
         .bufferDeviceAddress = VK_TRUE,
@@ -824,6 +973,7 @@ int main()
     VkPhysicalDeviceVulkan11Features physicalDeviceVulkan11Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
         .pNext = &physicalDeviceVulkan12Features,
+        .shaderDrawParameters = hardwareTracing ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceFeatures2 physicalDeviceVulkan10Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -848,10 +998,10 @@ int main()
         return -1;
     }
     vkGetDeviceQueue(device, queueFamilyIndex, 0, &queue);
-    
+
     Log::Info("VULKAN", "created device");
 
-    // -------------------------------------------------- ALLOCATOR CREATION -------------------------------------------------- // 
+    // -------------------------------------------------- ALLOCATOR CREATION -------------------------------------------------- //
 
     const VmaVulkanFunctions vulkanFunctions{
         .vkGetInstanceProcAddr = vkGetInstanceProcAddr,
@@ -860,7 +1010,7 @@ int main()
     };
 
     const VmaAllocatorCreateInfo allocatorCreateInfo{
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT, 
+        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
         .physicalDevice = physicalDevice,
         .device = device,
         .pVulkanFunctions = &vulkanFunctions,
@@ -875,8 +1025,8 @@ int main()
     }
     Log::Info("VULKAN", "created allocator");
 
-    // -------------------------------------------------- SWAPCHAIN CREATION -------------------------------------------------- // 
-    
+    // -------------------------------------------------- SWAPCHAIN CREATION -------------------------------------------------- //
+
     const VkPhysicalDeviceSurfaceInfo2KHR physicalDeviceSurfaceInfo{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
         .surface = surface,
@@ -936,7 +1086,7 @@ int main()
         return -1;
     }
 
-    const VkPresentModeKHR presentMode = 
+    const VkPresentModeKHR presentMode =
         (std::ranges::contains(presentModes, VK_PRESENT_MODE_MAILBOX_KHR)) ? VK_PRESENT_MODE_MAILBOX_KHR :
         (std::ranges::contains(presentModes, VK_PRESENT_MODE_FIFO_KHR))    ? VK_PRESENT_MODE_FIFO_KHR    : presentModes[0];
 
@@ -950,22 +1100,9 @@ int main()
         return -1;
     }
 
-    extent = surfaceCapabilities.surfaceCapabilities.currentExtent;
-    if (extent.width == UINT32_MAX || extent.height == UINT32_MAX)
-    {
-        const VkExtent2D& minExtent = surfaceCapabilities.surfaceCapabilities.minImageExtent;
-        const VkExtent2D& maxExtent = surfaceCapabilities.surfaceCapabilities.maxImageExtent;
-        
-        extent.width = std::clamp(windowWidth, minExtent.width, maxExtent.width);
-        extent.height = std::clamp(windowHeight, minExtent.height, maxExtent.height);
-    }
+    extent = GetSurfaceExtent(surfaceCapabilities.surfaceCapabilities);
 
-    const uint32_t minImageCountPreferred = 3;
-    uint32_t swapchainMinImageCount = std::max(surfaceCapabilities.surfaceCapabilities.minImageCount, minImageCountPreferred);
-    if (surfaceCapabilities.surfaceCapabilities.maxImageCount > 0 && swapchainMinImageCount > surfaceCapabilities.surfaceCapabilities.maxImageCount)
-    {
-        swapchainMinImageCount = surfaceCapabilities.surfaceCapabilities.maxImageCount;
-    }
+    uint32_t swapchainMinImageCount = GetSwapchainMinImageCount(surfaceCapabilities.surfaceCapabilities);
 
     const VkSwapchainCreateInfoKHR swapchainCreateInfo{
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
@@ -989,132 +1126,33 @@ int main()
         return -1;
     }
 
-    uint32_t imageCount = 0;
-    if (vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr)) != VK_SUCCESS)
     {
-        Log::Error("VULKAN", "failed to get swapchain images");
-        return -1;
-    }
-
-    images.resize(static_cast<size_t>(imageCount));
-    if (vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data())) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to get swapchain images");
-        return -1;
-    }
-    
-    VkImageViewCreateInfo imageViewCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = surfaceFormat.format,
-        .components = {
-            .r = VK_COMPONENT_SWIZZLE_IDENTITY,
-            .g = VK_COMPONENT_SWIZZLE_IDENTITY,
-            .b = VK_COMPONENT_SWIZZLE_IDENTITY,
-            .a = VK_COMPONENT_SWIZZLE_IDENTITY,
-        },
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel = 0,
-            .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = 1,
-        },
-    };
-
-    imageViews.resize(static_cast<size_t>(imageCount));
-    for (uint32_t i = 0; i < imageCount; ++i)
-    {
-        imageViewCreateInfo.image = images[i];
-        if (vkCheckErrors(vkCreateImageView(device, &imageViewCreateInfo, nullptr, &imageViews[i])) != VK_SUCCESS)
+        for (VkFormat format : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT})
         {
-            Log::Error("VULKAN", "failed to create image view");
+            VkFormatProperties properties{};
+            vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
+            if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
+            {
+                depthFormat = format;
+                break;
+            }
+        }
+        if (depthFormat == VK_FORMAT_UNDEFINED)
+        {
+            Log::Error("VULKAN", "no supported raster depth format");
             return -1;
         }
     }
-
-    const std::vector<VkFormat> depthFormatList = { 
-        VK_FORMAT_D32_SFLOAT_S8_UINT,
-        VK_FORMAT_D24_UNORM_S8_UINT,
-    };
-
-    for (const VkFormat& format : depthFormatList)
+    if (!CreateSwapchainAttachments())
     {
-        VkFormatProperties2 formatProperties{
-            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-        };
-        vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, &formatProperties);
-        
-        if (formatProperties.formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
-        {
-            depthFormat = format;
-            break;
-        }
-    }
-
-    const VkImageCreateInfo depthImageCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .format = depthFormat,
-        .extent = {
-            .width = windowWidth,
-            .height = windowHeight,
-            .depth = 1,
-        },
-        .mipLevels = 1,
-        .arrayLayers = 1,
-        .samples = VK_SAMPLE_COUNT_1_BIT,
-        .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-    };
-
-    const VmaAllocationCreateInfo depthImageAllocationCreateInfo{
-        .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-
-    if (vkCheckErrors(vmaCreateImage(allocator, &depthImageCreateInfo, &depthImageAllocationCreateInfo, &depthImage, &depthImageAllocation, &depthImageAllocationInfo)) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to create depth image");
+        Log::Error("VULKAN", "failed to create swapchain attachments");
+        DestroySwapchainAttachments();
         return -1;
-    }
-
-    const VkImageViewCreateInfo depthImageViewCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = depthImage,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = depthFormat,
-        .subresourceRange = { 
-            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, 
-            .levelCount = 1, 
-            .layerCount = 1,
-        },
-    };
-
-    if (vkCheckErrors(vkCreateImageView(device, &depthImageViewCreateInfo, nullptr, &depthImageView)) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to create depth image view");
-        return -1;
-    }
-
-    VkSemaphoreCreateInfo renderCompleteSemaphoreCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-    };
-    
-    renderCompleteSemaphores.resize(static_cast<size_t>(imageCount));
-    for (uint32_t i = 0; i < imageCount; ++i)
-    {
-        if (vkCheckErrors(vkCreateSemaphore(device, &renderCompleteSemaphoreCreateInfo, nullptr, &renderCompleteSemaphores[i])) != VK_SUCCESS)
-        {
-            Log::Error("VULKAN", "failed to create render-complete semaphores");
-            return -1;
-        }
     }
     Log::Info("VULKAN", "created swapchain");
 
-    // -------------------------------------------------- COMMAND POOL CREATION -------------------------------------------------- // 
-    
+    // -------------------------------------------------- COMMAND POOL CREATION -------------------------------------------------- //
+
     const VkCommandPoolCreateInfo commandPoolCreateInfo{
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -1140,8 +1178,8 @@ int main()
     }
     Log::Info("VULKAN", "created command pool");
 
-    // -------------------------------------------------- SYNC OBJECT CREATION -------------------------------------------------- // 
-    
+    // -------------------------------------------------- SYNC OBJECT CREATION -------------------------------------------------- //
+
     const VkSemaphoreCreateInfo imageAcquireSemaphoreCreateInfo{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO
     };
@@ -1170,559 +1208,159 @@ int main()
     }
     Log::Info("VULKAN", "created sync objects");
 
-    // -------------------------------------------------- MESH LOADING -------------------------------------------------- // 
-
-    const std::string meshPath = ASSETS_DIR "/suzanne.obj";
-
-    tinyobj::attrib_t meshAttributes;
-    std::vector<tinyobj::shape_t> meshShapes;
-    std::vector<tinyobj::material_t> meshMaterials;
-    if (!tinyobj::LoadObj(&meshAttributes, &meshShapes, &meshMaterials, nullptr, nullptr, meshPath.c_str()))
-    {
-        Log::Error("TINYOBJ", "failed to load {}", meshPath);
-        return -1;
-    }
-
-    std::vector<Vertex> vertices{};
-    std::vector<uint32_t> indices{};
-
-    for (tinyobj::index_t& index : meshShapes[0].mesh.indices)
-    {
-        Vertex vertex{
-            .position = {
-                meshAttributes.vertices[index.vertex_index * 3 + 0], 
-                meshAttributes.vertices[index.vertex_index * 3 + 1], 
-                meshAttributes.vertices[index.vertex_index * 3 + 2],
-            },
-            .normal = {
-                meshAttributes.normals[index.normal_index * 3 + 0],
-                meshAttributes.normals[index.normal_index * 3 + 1], 
-                meshAttributes.normals[index.normal_index * 3 + 2],
-            },
-            .tangent = { 1.0f, 0.0f, 0.0f }, // TODO: tangent vectors are needed for high visual quality
-            .colour = { 0.0f, 0.0f, 0.0f }, // TODO: maybe unnecessary
-            .texCoord = {
-                      meshAttributes.texcoords[index.texcoord_index * 2 + 0], 
-                1.0 - meshAttributes.texcoords[index.texcoord_index * 2 + 1],
-            },
-        };
-        vertices.push_back(vertex);
-        indices.push_back(indices.size());
-    }
-
-    const VkDeviceSize vertexSize = sizeof(Vertex) * vertices.size();
-    const VkDeviceSize indexSize = sizeof(uint32_t) * indices.size();
-    
-    const VkBufferCreateInfo meshBufferCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = vertexSize + indexSize,
-        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-    };
-
-    const VmaAllocationCreateInfo meshAllocationCreateInfo{
-        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT       |
-                 VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT |
-                 VMA_ALLOCATION_CREATE_MAPPED_BIT,
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-
-    if (vkCheckErrors(vmaCreateBuffer(allocator, &meshBufferCreateInfo, &meshAllocationCreateInfo, &meshBuffer, &meshAllocation, &meshAllocationInfo)) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to create mesh buffer");
-        return -1;
-    }
-
-    std::memcpy(meshAllocationInfo.pMappedData, vertices.data(), vertexSize);
-    std::memcpy(static_cast<char*>(meshAllocationInfo.pMappedData) + vertexSize, indices.data(), indexSize);
-
-    meshVertexCount = static_cast<uint32_t>(vertices.size());
-    meshIndexCount = static_cast<uint32_t>(indices.size());
-
-    Log::Info("VULKAN", "created mesh");
-
-    // -------------------------------------------------- TEXTURE LOADING -------------------------------------------------- // 
-
-	ktxTexture* ktxTexture = nullptr;
-	const std::string filename = ASSETS_DIR "/suzanne0.ktx";
-	ktxTexture_CreateFromNamedFile(filename.c_str(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &ktxTexture);
-	
-    const VkImageCreateInfo textureImageCreateInfo{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-		.imageType = VK_IMAGE_TYPE_2D,
-		.format = ktxTexture_GetVkFormat(ktxTexture),
-		.extent = {.width = ktxTexture->baseWidth, .height = ktxTexture->baseHeight, .depth = 1 },
-		.mipLevels = ktxTexture->numLevels,
-		.arrayLayers = 1,
-		.samples = VK_SAMPLE_COUNT_1_BIT,
-		.tiling = VK_IMAGE_TILING_OPTIMAL,
-		.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-	};
-		
-    const VmaAllocationCreateInfo textureAllocationCreateInfo{
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-		
-    vkCheckErrors(vmaCreateImage(allocator, &textureImageCreateInfo, &textureAllocationCreateInfo, &texture.image, &texture.allocation, nullptr));
-	
-    const VkImageViewCreateInfo textureImageViewCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-        .image = texture.image, 
-        .viewType = VK_IMAGE_VIEW_TYPE_2D, 
-        .format = textureImageCreateInfo.format, 
-        .subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-            .levelCount = ktxTexture->numLevels, 
-            .layerCount = 1,
-        },
-    };
-	
-    vkCheckErrors(vkCreateImageView(device, &textureImageViewCreateInfo, nullptr, &texture.view));
-	
-    // Upload	
-    VkBuffer imageSourceBuffer{};
-	VmaAllocation imageSourceAllocation{};
-	
-    const VkBufferCreateInfo imageSourceBufferCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 
-        .size = (uint32_t)ktxTexture->dataSize, 
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-    };
-	
-    const VmaAllocationCreateInfo imageSourceAllocationCreateInfo{
-        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | 
-                 VMA_ALLOCATION_CREATE_MAPPED_BIT, 
-        .usage = VMA_MEMORY_USAGE_AUTO,
-    };
-	
-    VmaAllocationInfo imageSourceAllocationInfo{};
-	vkCheckErrors(vmaCreateBuffer(allocator, &imageSourceBufferCreateInfo, &imageSourceAllocationCreateInfo, &imageSourceBuffer, &imageSourceAllocation, &imageSourceAllocationInfo));
-    std::memcpy(imageSourceAllocationInfo.pMappedData, ktxTexture->pData, ktxTexture->dataSize);
-	
-    const VkFenceCreateInfo fenceOneTimeCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-    };
-	VkFence fenceOneTime = VK_NULL_HANDLE;
-	vkCheckErrors(vkCreateFence(device, &fenceOneTimeCreateInfo, nullptr, &fenceOneTime));
-
-	VkCommandBuffer commandBufferOneTime = VK_NULL_HANDLE;
-	const VkCommandBufferAllocateInfo commandBufferOneTimeAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 
-        .commandPool = commandPool, 
-        .commandBufferCount = 1,
-    };
-
-    vkCheckErrors(vkAllocateCommandBuffers(device, &commandBufferOneTimeAllocateInfo, &commandBufferOneTime));
-
-    const VkCommandBufferBeginInfo commandBufferOneTimeBeginInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    };
-	
-    vkCheckErrors(vkBeginCommandBuffer(commandBufferOneTime, &commandBufferOneTimeBeginInfo));
-	const VkImageMemoryBarrier2 textureImageMemoryBarrier{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-		.srcStageMask = VK_PIPELINE_STAGE_2_NONE,
-		.srcAccessMask = VK_ACCESS_2_NONE,
-		.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-		.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.image = texture.image,
-		.subresourceRange = { 
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-            .levelCount = ktxTexture->numLevels, 
-            .layerCount = 1,
-        },
-	};
-		
-    VkDependencyInfo textureDependecyInfo{ 
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
-        .imageMemoryBarrierCount = 1, 
-        .pImageMemoryBarriers = &textureImageMemoryBarrier,
-    };
-	vkCmdPipelineBarrier2(commandBufferOneTime, &textureDependecyInfo);
-
-	std::vector<VkBufferImageCopy> copyRegions{};
-	for (uint32_t j = 0; j < ktxTexture->numLevels; ++j)
-    {
-		ktx_size_t mipOffset{0};
-		KTX_error_code ret = ktxTexture_GetImageOffset(ktxTexture, j, 0, 0, &mipOffset);
-        UNUSED(ret);
-		copyRegions.push_back({
-			.bufferOffset = mipOffset,
-			.imageSubresource{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                .mipLevel = static_cast<uint32_t>(j), 
-                .layerCount = 1,
-            },
-			.imageExtent{
-                .width = ktxTexture->baseWidth >> j, 
-                .height = ktxTexture->baseHeight >> j, 
-                .depth = 1,
-            },
-		});
-	}	
-    
-    vkCmdCopyBufferToImage(commandBufferOneTime, imageSourceBuffer, texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(copyRegions.size()), copyRegions.data());
-
-    const VkImageMemoryBarrier2 textureImageMemoryBarrierRead{
-		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-		.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
-		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-		.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-		.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-		.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-		.image = texture.image,
-		.subresourceRange = {
-            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-            .levelCount = ktxTexture->numLevels, 
-            .layerCount = 1,
-        },
-	};
-		
-    textureDependecyInfo.pImageMemoryBarriers = &textureImageMemoryBarrierRead;
-	vkCmdPipelineBarrier2(commandBufferOneTime, &textureDependecyInfo);
-	vkCheckErrors(vkEndCommandBuffer(commandBufferOneTime));
-
-    const VkCommandBufferSubmitInfo commandBufferOneTimeSubmitInfo{
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 
-        .commandBuffer = commandBufferOneTime,
-    };
-	
-    const VkSubmitInfo2 oneTimeSubmitInfo{
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 
-        .commandBufferInfoCount = 1, 
-        .pCommandBufferInfos = &commandBufferOneTimeSubmitInfo,
-    };
-	
-    vkCheckErrors(vkQueueSubmit2(queue, 1, &oneTimeSubmitInfo, fenceOneTime));
-	vkCheckErrors(vkWaitForFences(device, 1, &fenceOneTime, VK_TRUE, UINT64_MAX));
-
-    vkDestroyFence(device, fenceOneTime, nullptr);
-    vmaDestroyBuffer(allocator, imageSourceBuffer, imageSourceAllocation);
-
-    // Sampler
-	const VkSamplerCreateInfo samplerCreateInfo{
-		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-		.magFilter = VK_FILTER_LINEAR,
-		.minFilter = VK_FILTER_LINEAR,
-		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-		.anisotropyEnable = VK_TRUE,
-		.maxAnisotropy = 8.0f,
-		.maxLod = static_cast<float>(ktxTexture->numLevels),
-	};
-		
-    vkCheckErrors(vkCreateSampler(device, &samplerCreateInfo, nullptr, &texture.sampler));
-	ktxTexture_Destroy(ktxTexture);
-    
-    const VkDescriptorImageInfo textureDescriptor{
-        .sampler = texture.sampler, 
-        .imageView = texture.view, 
-        .imageLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-    };
-
-    // Descriptor (indexing)
-	const VkDescriptorBindingFlags descriptorBindingFlags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-	const VkDescriptorSetLayoutBindingFlagsCreateInfo descriptorSetLayoutBindingFlagsCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, 
-        .bindingCount = 1, 
-        .pBindingFlags = &descriptorBindingFlags,
-    };
-	const VkDescriptorSetLayoutBinding descriptorSetLayoutBinding{
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
-        .descriptorCount = 1, 
-        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-    };
-	const VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 
-        .pNext = &descriptorSetLayoutBindingFlagsCreateInfo, 
-        .bindingCount = 1, 
-        .pBindings = &descriptorSetLayoutBinding,
-    };
-	vkCheckErrors(vkCreateDescriptorSetLayout(device, &descriptorSetLayoutCreateInfo, nullptr, &descriptorSetLayout));
-	
-    const VkDescriptorPoolSize descriptorPoolSize{
-        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
-        .descriptorCount = 1,
-    };
-    const VkDescriptorPoolCreateInfo descriptorPoolCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, 
-        .maxSets = 1, 
-        .poolSizeCount = 1, 
-        .pPoolSizes = &descriptorPoolSize,
-    };
-
-	vkCheckErrors(vkCreateDescriptorPool(device, &descriptorPoolCreateInfo, nullptr, &descriptorPool));
-	
-    const uint32_t descriptorCount = 1;
-	const VkDescriptorSetVariableDescriptorCountAllocateInfo descriptorSetVariableDescriptorCountAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT, 
-        .descriptorSetCount = 1, 
-        .pDescriptorCounts = &descriptorCount,
-    };
-
-    const VkDescriptorSetAllocateInfo descriptorSetAllocateInfo{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 
-        .pNext = &descriptorSetVariableDescriptorCountAllocateInfo, 
-        .descriptorPool = descriptorPool, 
-        .descriptorSetCount = 1, 
-        .pSetLayouts = &descriptorSetLayout,
-    };
-	vkCheckErrors(vkAllocateDescriptorSets(device, &descriptorSetAllocateInfo, &descriptorSet));
-	
-    const VkWriteDescriptorSet writeDescriptorSet{
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 
-        .dstSet = descriptorSet, 
-        .dstBinding = 0, 
-        .descriptorCount = 1, 
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 
-        .pImageInfo = &textureDescriptor,
-    };
-	vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
-
-    // -------------------------------------------------- SHADER DATA BUFFERS -------------------------------------------------- // 
-    
-    for (uint32_t i = 0; i < maxFrameCountInFlight; ++i)
-    {
-        const VkBufferCreateInfo shaderBufferCreateInfo{
-            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            .size = sizeof(ShaderData),
-            .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        };
-        const VmaAllocationCreateInfo shaderBufferAllocationCreateInfo{
-            .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT       |
-                     VMA_ALLOCATION_CREATE_HOST_ACCESS_ALLOW_TRANSFER_INSTEAD_BIT |
-                     VMA_ALLOCATION_CREATE_MAPPED_BIT,
-            .usage = VMA_MEMORY_USAGE_AUTO,
-        };
-        if (vkCheckErrors(vmaCreateBuffer(allocator, &shaderBufferCreateInfo, &shaderBufferAllocationCreateInfo, 
-            &shaderDataBuffers[i].buffer, &shaderDataBuffers[i].allocation, &shaderDataBuffers[i].allocationInfo)) != VK_SUCCESS)
-        {
-            Log::Error("VULKAN", "failed to create shader buffer");
+    const UploadContext upload{physicalDevice, device, allocator, queue, commandPool, hardwareTracing};
+    std::array<Buffer, maxFrameCountInFlight> shaderDataBuffers;
+    for (auto& buffer : shaderDataBuffers)
+        if (!Buffer::CreateHostVisible(upload, sizeof(FrameUniforms), VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, buffer))
             return -1;
+
+    const auto loadScene = [&](const std::string& path, const WalkPreset* walk) -> std::unique_ptr<RenderScene> {
+        auto candidate = std::make_unique<RenderScene>(upload);
+        if (!candidate->Initialize(path, extent, surfaceFormat.format, depthFormat, queueFamilyIndex,
+                commandBuffers[0], maxFrameCountInFlight, transform.GetModelMatrix(), walk))
+            return nullptr;
+        return candidate;
+    };
+    auto scene = loadScene(scenePath, controls.walk);
+    if (!scene || (requireHardware && !scene->hardware) ||
+        ((controls.Uses(Renderer::Software) || controls.Uses(Renderer::Brute)) && !scene->software.pipeline))
+    {
+        Log::Error("MAIN", "cannot render {} using the requested backend", scenePath);
+        return -1;
+    }
+    WalkPlayer player{};
+    const auto resetView = [&] {
+        camera = initialCamera;
+        if (const auto* preset = controls.walk)
+        {
+            player = {.feet = preset->mirror + glm::vec3(2.55f * preset->scale, 0, 0)};
+            camera = Camera({}, glm::identity<glm::quat>(), glm::radians(61.0f), 0.1f, 160.0f);
+            camera.Rotate(-glm::half_pi<float>(), 0.275f, 1.0f);
         }
-        
-        const VkBufferDeviceAddressInfo shaderBufferDeviceAddressInfo{
-            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-            .buffer = shaderDataBuffers[i].buffer,
-        };
-        shaderDataBuffers[i].deviceAddress = vkGetBufferDeviceAddress(device, &shaderBufferDeviceAddressInfo);
-    }
-
-    // -------------------------------------------------- SHADER CREATION -------------------------------------------------- // 
-
-    const std::string shaderPath = SHADERS_DIR "/shader.spv";
-    const std::vector<char> shaderCode = ReadShaderFile(shaderPath);
-    if (shaderCode.empty())
-    {
-        return -1;
-    }
-
-    const VkShaderModuleCreateInfo shaderModuleCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = shaderCode.size(),
-        .pCode = reinterpret_cast<const uint32_t*>(shaderCode.data()),
+        resetCameraCursor = true;
     };
-
-
-    if (vkCheckErrors(vkCreateShaderModule(device, &shaderModuleCreateInfo, nullptr, &shaderModule)) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to create shader module");
-        return -1;
-    }
-    
-    const std::vector<VkPipelineShaderStageCreateInfo> pipelineShaderStageCreateInfos = {
+    const auto startWalk = [&] {
+        if (controls.walk)
         {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_VERTEX_BIT,
-            .module = shaderModule,
-            .pName = "main",
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .module = shaderModule,
-            .pName = "main",
-        },
+            if (!controls.compare && controls.renderer == Renderer::Raster)
+                controls.renderer = scene->hardware ? Renderer::Hardware :
+                    (scene->software.pipeline ? Renderer::Software : Renderer::Raster);
+            controls.lightPosition = controls.walk->mirror + glm::vec3(2.0f, 4.4f, 0.4f) * controls.walk->scale;
+        }
+        resetView();
     };
-
-    Log::Info("VULKAN", "created shader");
-
-    // -------------------------------------------------- GRAPHICS PIPELINE CREATION -------------------------------------------------- // 
-   
-    const VkPushConstantRange pushConstantRange{
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
-        .size = sizeof(VkDeviceAddress),
+    startWalk();
+    const auto walkForward = [] {
+        glm::vec3 forward = -glm::vec3(glm::inverse(camera.GetViewMatrix())[2]);
+        forward.y = 0;
+        return glm::normalize(forward);
     };
+    std::string loadError;
+    if (scenePath.size() < controls.path.size())
+        std::copy(scenePath.begin(), scenePath.end(), controls.path.begin());
 
-	const VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, // 0
-        .pSetLayouts = &descriptorSetLayout, // nullptr
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &pushConstantRange,
-    };
-	
-    if (vkCheckErrors(vkCreatePipelineLayout(device, &pipelineLayoutCreateInfo, nullptr, &pipelineLayout)) != VK_SUCCESS)
+    DebugMenu debugMenu;
+    bool debugMenuAvailable = debugMenu.Initialize(window, instance, physicalDevice, device, queueFamilyIndex, queue,
+        surfaceFormat.format, swapchainMinImageCount, static_cast<uint32_t>(images.size()));
+    if (debugMenuAvailable)
     {
-        Log::Error("VULKAN", "failed to create pipeline layout");
-        return -1;
+        glfwSetWindowUserPointer(window, &debugMenu);
+        if (showMenu) SetDebugMenuOpen(window, true);
+        Log::Info("MENU", "press F1 to toggle the developer menu");
+    }
+    else
+    {
+        debugMenu.Shutdown();
+        Log::Warning("MENU", "developer menu could not be initialized");
     }
 
-	const VkVertexInputBindingDescription vertexInputBindingDescription = Vertex::GetBindingDescription();
-    const std::array vertexInputAttributeDescriptions = Vertex::GetAttributeDescriptions();
-
-    const VkPipelineVertexInputStateCreateInfo pipelineVertexInputStateCreateInfo{
-		.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-		.vertexBindingDescriptionCount = 1,
-		.pVertexBindingDescriptions = &vertexInputBindingDescription,
-		.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexInputAttributeDescriptions.size()),
-		.pVertexAttributeDescriptions = vertexInputAttributeDescriptions.data(),
-	};
-
-	const VkPipelineInputAssemblyStateCreateInfo pipelineInputAssemblyStateCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, 
-        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-    };
-	
-    const std::vector<VkDynamicState> dynamicStates{ 
-        VK_DYNAMIC_STATE_VIEWPORT, 
-        VK_DYNAMIC_STATE_SCISSOR,
-    };
-	
-    const VkPipelineDynamicStateCreateInfo pipelineDynamicStateCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, 
-        .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
-        .pDynamicStates = dynamicStates.data(),
-    };
-	
-    const VkPipelineViewportStateCreateInfo pipelineViewportStateCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, 
-        .viewportCount = 1, 
-        .scissorCount = 1,
-    };
-	
-    const VkPipelineRasterizationStateCreateInfo pipelineRasterisationStateCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, 
-        .lineWidth = 1.0f,
-    };
-	
-    const VkPipelineMultisampleStateCreateInfo pipelineMultisampleStateCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, 
-        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
-    };
-	
-    const VkPipelineDepthStencilStateCreateInfo pipelineDepthStencilStateCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, 
-        .depthTestEnable = VK_TRUE, 
-        .depthWriteEnable = VK_TRUE, 
-        .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
-    };
-	
-    const VkPipelineColorBlendAttachmentState pipelineColourBlendAttachmentState{ 
-        .colorWriteMask = 0xF,
-    };
-	
-    const VkPipelineColorBlendStateCreateInfo pipelineColourBlendStateCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, 
-        .attachmentCount = 1, 
-        .pAttachments = &pipelineColourBlendAttachmentState,
-    };
-	
-    const VkPipelineRenderingCreateInfo pipelineRenderingCreateInfo{ 
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, 
-        .colorAttachmentCount = 1, 
-        .pColorAttachmentFormats = &surfaceFormat.format, 
-        .depthAttachmentFormat = depthFormat,
-    };
-	
-    const VkGraphicsPipelineCreateInfo graphicsPipelineCreateInfo{
-		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-		.pNext = &pipelineRenderingCreateInfo,
-		.stageCount = static_cast<uint32_t>(pipelineShaderStageCreateInfos.size()),
-		.pStages = pipelineShaderStageCreateInfos.data(),
-		.pVertexInputState = &pipelineVertexInputStateCreateInfo,
-		.pInputAssemblyState = &pipelineInputAssemblyStateCreateInfo,
-		.pViewportState = &pipelineViewportStateCreateInfo,
-		.pRasterizationState = &pipelineRasterisationStateCreateInfo,
-		.pMultisampleState = &pipelineMultisampleStateCreateInfo,
-		.pDepthStencilState = &pipelineDepthStencilStateCreateInfo,
-		.pColorBlendState = &pipelineColourBlendStateCreateInfo,
-		.pDynamicState = &pipelineDynamicStateCreateInfo,
-		.layout = pipelineLayout,
-	};
-	
-    if (vkCheckErrors(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &graphicsPipelineCreateInfo, nullptr, &pipeline)) != VK_SUCCESS)
-    {
-        Log::Error("VULKAN", "failed to create graphics pipeline");
-        return -1;
-    }
-    Log::Info("VULKAN", "created graphics pipeline");
-    
-    // -------------------------------------------------- MAIN LOOP -------------------------------------------------- // 
-
-    uint64_t frameCounter = 0;
-    double frameTimer = 0.0;
+    // -------------------------------------------------- MAIN LOOP -------------------------------------------------- //
 
     double previousTime = glfwGetTime();
+    double fpsStart = previousTime;
+    double nextFpsLog = previousTime + 1.0;
+    double fps = 0.0;
+    uint32_t fpsFrames = 0;
+    FrameHistory history;
+    struct Presentation { double time = 0, intervalMs = 0; };
+    std::array<Presentation, maxFrameCountInFlight> presentations{};
+    double previousPresent = 0;
+    const auto resetHistory = [&] {
+        history.Clear();
+        presentations.fill({});
+        previousPresent = 0;
+    };
+    const auto restartFps = [&] {
+        resetHistory();
+        fpsStart = previousTime = glfwGetTime();
+        fpsFrames = 0;
+        fps = 0.0;
+    };
 
-    while (!glfwWindowShouldClose(window))
-    {   
-        // -------------------------------------------------- INPUT HANDLING -------------------------------------------------- // 
-        
+    bool frameFailed = false;
+    std::vector<double> samples;
+    std::vector<double> rightSamples;
+    VkExtent2D lastGrid{};
+    bool wasComparing = false;
+    bool graphEnabled = false;
+    Renderer graphLeft = controls.renderer, graphRight = controls.other;
+    constexpr uint32_t warmupFrames = 24;
+    uint32_t presented = 0;
+    WalkPlayer routePlayer{};
+    const auto recordSample = [&](uint32_t frame, double ms) {
+        if (frame >= warmupFrames)
+            samples.push_back(ms);
+    };
+    double motionTime = 0.0;
+    while (!glfwWindowShouldClose(window) && (!frameLimit || presented < frameLimit))
+    {
+        // -------------------------------------------------- INPUT HANDLING -------------------------------------------------- //
+
         glfwPollEvents();
+        if (glfwWindowShouldClose(window))
+            break;
 
         const double currentTime = glfwGetTime();
         const double deltaTime = currentTime - previousTime;
         previousTime = currentTime;
 
-        frameCounter++;
-        frameTimer += deltaTime;
-        if (frameTimer > 1.0)
+
+        // -------------------------------------------------- UPDATE SWAPCHAIN -------------------------------------------------- //
+
+        if (windowWidth == 0 || windowHeight == 0)
         {
-            const double fps = static_cast<double>(frameCounter) / frameTimer;
-            Log::Verbose("MAINLOOP", "FPS: {:.1f}", fps);
-            frameCounter = 0;
-            frameTimer = 0.0;
+            glfwWaitEvents();
+            restartFps();
+            continue;
         }
 
-        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) { glfwSetWindowShouldClose(window, GLFW_TRUE); }
-
-        glm::vec3 cameraDirection(0.0f, 0.0f, 0.0f);
-        if      (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)            { cameraDirection.x -= 1.0f; }
-        else if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)            { cameraDirection.x += 1.0f; }
-        if      (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)            { cameraDirection.z -= 1.0f; }
-        else if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)            { cameraDirection.z += 1.0f; }
-        if      (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) { cameraDirection.y -= 1.0f; }
-        else if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS)        { cameraDirection.y += 1.0f; }
-        
-        if (cameraDirection != glm::vec3(0.0f, 0.0f, 0.0f))
-        {
-            const double cameraSpeed = 4.0;
-            cameraDirection = glm::normalize(cameraDirection);
-            camera.Translate(static_cast<float>(cameraSpeed * deltaTime) * cameraDirection);
-        }
-
-        // -------------------------------------------------- UPDATE SWAPCHAIN -------------------------------------------------- // 
-		
         if (updateSwapchain)
         {
 			updateSwapchain = false;
-			vkCheckErrors(vkDeviceWaitIdle(device));
-			vkCheckErrors(vkGetPhysicalDeviceSurfaceCapabilities2KHR(physicalDevice, &physicalDeviceSurfaceInfo, &surfaceCapabilities));
+            if (vkCheckErrors(vkDeviceWaitIdle(device)) != VK_SUCCESS ||
+                vkCheckErrors(vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+                    physicalDevice, &physicalDeviceSurfaceInfo, &surfaceCapabilities)) != VK_SUCCESS)
+            {
+                frameFailed = true;
+                break;
+            }
 
+            extent = GetSurfaceExtent(surfaceCapabilities.surfaceCapabilities);
+            if (extent.width == 0 || extent.height == 0)
+            {
+                updateSwapchain = true;
+                glfwWaitEvents();
+                continue;
+            }
+
+            swapchainMinImageCount = GetSwapchainMinImageCount(surfaceCapabilities.surfaceCapabilities);
             const VkSwapchainCreateInfoKHR newSwapchainCreateInfo{
                 .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
                 .surface = surface,
                 .minImageCount = swapchainMinImageCount,
                 .imageFormat = surfaceFormat.format,
                 .imageColorSpace = surfaceFormat.colorSpace,
-                .imageExtent = {
-                    .width = windowWidth,
-                    .height = windowHeight,
-                },
+                .imageExtent = extent,
                 .imageArrayLayers = 1,
                 .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                 .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -1732,138 +1370,323 @@ int main()
                 .clipped = VK_TRUE,
                 .oldSwapchain = swapchain,
             };
-			
-            vkCheckErrors(vkCreateSwapchainKHR(device, &newSwapchainCreateInfo, nullptr, &swapchain));
 
-			for (uint32_t i = 0; i < imageCount; ++i)
+            VkSwapchainKHR replacement = VK_NULL_HANDLE;
+            if (vkCheckErrors(vkCreateSwapchainKHR(device, &newSwapchainCreateInfo, nullptr, &replacement)) != VK_SUCCESS)
             {
-				vkDestroyImageView(device, imageViews[i], nullptr);
-			}
-			vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr));
-
-            images.resize(imageCount);
-			vkCheckErrors(vkGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data()));
-			imageViews.resize(imageCount);
-			for (uint32_t i = 0; i < imageCount; ++i)
-            {
-				VkImageViewCreateInfo temporaryImageViewCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-                    .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, 
-                    .format = surfaceFormat.format, 
-                    .subresourceRange = {
-                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                        .levelCount = 1, 
-                        .layerCount = 1,
-                    },
-                };
-				vkCheckErrors(vkCreateImageView(device, &temporaryImageViewCreateInfo, nullptr, &imageViews[i]));
-			}
-			for (VkSemaphore& semaphore : renderCompleteSemaphores) 
-            {
-				vkDestroySemaphore(device, semaphore, nullptr);
-			}
-		
-            renderCompleteSemaphores.resize(imageCount);
-			for (VkSemaphore& semaphore : renderCompleteSemaphores)
-            {
-				vkCheckErrors(vkCreateSemaphore(device, &renderCompleteSemaphoreCreateInfo, nullptr, &semaphore));
-			}
-			
-            vkDestroySwapchainKHR(device, newSwapchainCreateInfo.oldSwapchain, nullptr);
-
-			vmaDestroyImage(allocator, depthImage, depthImageAllocation);
-			vkDestroyImageView(device, depthImageView, nullptr);
-
-            const VkImageCreateInfo temporaryDepthImageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                .imageType = VK_IMAGE_TYPE_2D,
-                .format = depthFormat,
-                .extent = {
-                    .width = windowWidth,
-                    .height = windowHeight,
-                    .depth = 1,
-                },
-                .mipLevels = 1,
-                .arrayLayers = 1,
-                .samples = VK_SAMPLE_COUNT_1_BIT,
-                .tiling = VK_IMAGE_TILING_OPTIMAL,
-                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-            };
-
-            const VmaAllocationCreateInfo temporaryDepthImageAllocationCreateInfo{
-                .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
-                .usage = VMA_MEMORY_USAGE_AUTO,
-            };
-
-            if (vkCheckErrors(vmaCreateImage(allocator, &temporaryDepthImageCreateInfo, 
-                &temporaryDepthImageAllocationCreateInfo, &depthImage, &depthImageAllocation, &depthImageAllocationInfo)) != VK_SUCCESS)
-            {
-                Log::Error("VULKAN", "failed to create depth image");
-                return -1;
+                frameFailed = true;
+                break;
             }
 
-			const VkImageViewCreateInfo temporaryDepthImageViewCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, 
-                .image = depthImage, 
-                .viewType = VK_IMAGE_VIEW_TYPE_2D, 
-                .format = depthFormat, 
-                .subresourceRange = {
-                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, 
-                    .levelCount = 1, 
-                    .layerCount = 1,
-                },
-            };
-			vkCheckErrors(vkCreateImageView(device, &temporaryDepthImageViewCreateInfo, nullptr, &depthImageView));
+            DestroySwapchainAttachments();
+            vkDestroySwapchainKHR(device, swapchain, nullptr);
+            swapchain = replacement;
+            if (!CreateSwapchainAttachments())
+            {
+                Log::Error("VULKAN", "failed to recreate swapchain attachments");
+                frameFailed = true;
+                break;
+            }
+            if (!scene->Resize(extent))
+            {
+                Log::Error("VULKAN", "failed to resize the ray tracing render targets");
+                frameFailed = true;
+                break;
+            }
+            restartFps();
+            if (debugMenuAvailable && !debugMenu.UpdateSwapchain(surfaceFormat.format, swapchainMinImageCount,
+                    static_cast<uint32_t>(images.size())))
+            {
+                SetDebugMenuOpen(window, false);
+                glfwSetWindowUserPointer(window, nullptr);
+                debugMenu.Shutdown();
+                debugMenuAvailable = false;
+                Log::Warning("MENU", "developer menu was disabled after swapchain recreation");
+            }
 		}
 
-        // -------------------------------------------------- WAIT FOR CPU-GPU SYNCHRONISATION -------------------------------------------------- // 
+        if (controls.loadRequested)
+        {
+            controls.loadRequested = false;
+            if (vkCheckErrors(vkDeviceWaitIdle(device)) != VK_SUCCESS)
+            {
+                frameFailed = true;
+                break;
+            }
+            if (auto candidate = loadScene(controls.path.data(), controls.pendingWalk))
+            {
+                scene = std::move(candidate);
+                scenePath = controls.path.data();
+                if (controls.walk && !controls.pendingWalk)
+                    controls.lightPosition = DebugMenuControls{}.lightPosition;
+                controls.walk = controls.pendingWalk;
+                controls.animate = false;
+                loadError.clear();
+                if ((IsCompute(controls.renderer) && !scene->software.pipeline) ||
+                    (controls.renderer == Renderer::Hardware && !scene->hardware))
+                    controls.renderer = Renderer::Raster;
+                startWalk();
+            }
+            else
+                loadError = controls.pendingWalk ? "Missing scene? Run scripts/fetch_walks.py." : "Load failed. Kept the previous scene.";
+            controls.pendingWalk = nullptr;
+            restartFps();
+        }
+        if (toggleSoftware)
+        {
+            toggleSoftware = false;
+            if (scene->software.pipeline)
+                controls.renderer = controls.renderer == Renderer::Software ? Renderer::Raster : Renderer::Software;
+            else
+                Log::Warning("MAIN", "software tracing unavailable for this scene");
+        }
+
+        // -------------------------------------------------- WAIT FOR CPU-GPU SYNCHRONISATION -------------------------------------------------- //
 
         if (vkCheckErrors(vkWaitForFences(device, 1, &fences[frameIndex], true, UINT64_MAX)) != VK_SUCCESS)
         {
             Log::Error("VULKAN", "failed to wait for fences");
-            return -1;
+            frameFailed = true;
+            break;
         }
 
-		if (vkCheckErrors(vkResetFences(device, 1, &fences[frameIndex])) != VK_SUCCESS)
-        {
-            Log::Error("VULKAN", "failed to reset fence");
-            return -1;
-        }
+        // -------------------------------------------------- ACQUIRE NEXT IMAGE FROM SWAPCHAIN -------------------------------------------------- //
 
-        // -------------------------------------------------- ACQUIRE NEXT IMAGE FROM SWAPCHAIN -------------------------------------------------- // 
-
-		VkResult result = vkCheckErrors(vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, imageAcquireSemaphores[frameIndex], VK_NULL_HANDLE, &imageIndex));
+		VkResult result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, imageAcquireSemaphores[frameIndex], VK_NULL_HANDLE, &imageIndex);
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
         {
             updateSwapchain = true;
+            continue;
         }
+        if (result == VK_SUBOPTIMAL_KHR)
+            updateSwapchain = true;
         else if (result != VK_SUCCESS)
         {
-            Log::Error("VULKAN", "failed to acquire next image");
-            return -1;
+            Log::Error("VULKAN", "failed to acquire next image ({})", static_cast<int>(result));
+            frameFailed = true;
+            break;
         }
 
-        // -------------------------------------------------- UPDATE SHADER DATA -------------------------------------------------- // 
+        if (toggleComparison)
+        {
+            toggleComparison = false;
+            controls.compare = !controls.compare;
+        }
+        controls.NormalizeComparison(scene->software.pipeline != VK_NULL_HANDLE, scene->hardware.has_value());
+        const Renderer sampledMode = controls.renderer;
+        auto gpuTime = scene->ReadTime(2 * frameIndex, sampledMode);
+        if (frameLimit && presented >= warmupFrames + maxFrameCountInFlight && gpuTime)
+            recordSample(presented - maxFrameCountInFlight, *gpuTime);
+        if (toggleGraph)
+        {
+            toggleGraph = false;
+            controls.showGraph = !controls.showGraph;
+        }
+        const bool drawUi = debugMenuAvailable &&
+            (debugMenuOpen || controls.showFps || controls.compare || controls.showGraph);
+        if (drawUi)
+            debugMenu.BeginFrame(extent);
+        if (debugMenuOpen)
+        {
+            const DebugMenuInfo menuInfo{
+                .scene = scenePath.c_str(),
+                .loadError = loadError.c_str(),
+                .softwareAvailable = scene->software.pipeline != VK_NULL_HANDLE,
+                .hardwareAvailable = scene->hardware.has_value(),
+                .bvhNodes = scene->software.nodeCount,
+                .traceExtent = scene->lastTraceExtent,
+                .opaqueTriangles = scene->gpu.opaqueTriangleCount,
+                .meshes = static_cast<uint32_t>(scene->gpu.meshes.size()),
+                .materials = scene->gpu.materialCount,
+                .textures = static_cast<uint32_t>(scene->gpu.textures.size()) - 2,
+                .gpuName = gpuName,
+                .extent = extent,
+                .frameMilliseconds = deltaTime * 1000.0,
+                .triangleCount = scene->gpu.indexCount / 3,
+                .rayTracing = scene->hardware ? &scene->hardware->GetAccelerationStructureStats() : nullptr,
+                .gpuMilliseconds = gpuTime,
+            };
+            if (debugMenu.Build(menuInfo, controls))
+                resetView();
+            if (controls.renderer != sampledMode) gpuTime.reset();
+        }
+
+        const bool compare = controls.compare && extent.width >= 2;
+        // Resolve input once, after ImGui has processed this frame's widgets.
+        // Both panes then use the same camera matrices and player position.
+        ComparisonInput input{};
+        if (debugMenuOpen && compare && !fixedCamera)
+        {
+            input = debugMenu.ReadComparisonInput();
+            if (input.focusViewport)
+                SetDebugMenuOpen(window, false);
+            if (input.look.x || input.look.y)
+                camera.Rotate(input.look.x, input.look.y, cursorSensitivity);
+            if (input.scroll)
+                camera.Zoom(input.scroll, zoomSensitivity);
+        }
+        if (toggleCamera || input.switchCamera)
+        {
+            if (controls.walk) controls.thirdPerson = !controls.thirdPerson;
+            toggleCamera = false;
+        }
+        if (!fixedCamera && (!debugMenuOpen || input.keyboard))
+        {
+            glm::vec3 cameraDirection(0.0f, 0.0f, 0.0f);
+            if      (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)            { cameraDirection.x -= 1.0f; }
+            else if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)            { cameraDirection.x += 1.0f; }
+            if      (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)            { cameraDirection.z -= 1.0f; }
+            else if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)            { cameraDirection.z += 1.0f; }
+            const bool down = glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
+                              glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS;
+            if (controls.walk)
+            {
+                const bool up = glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                                glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+                const auto forward = walkForward();
+                const auto right = glm::cross(forward, glm::vec3(0, 1, 0));
+                auto move = right * cameraDirection.x - forward * cameraDirection.z;
+                if (glm::dot(move, move) > 0) move = glm::normalize(move);
+                player.Update(scene->walkMap, move, float(up) - float(down), jumpRequested || input.jump,
+                    controls.mirror, static_cast<float>(std::min(deltaTime, 0.05)));
+            }
+            else
+            {
+                if (down) cameraDirection.y = -1.f;
+                else if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) cameraDirection.y = 1.f;
+                if (cameraDirection != glm::vec3(0.0f))
+                    camera.Translate(static_cast<float>(4.0 * deltaTime) * glm::normalize(cameraDirection));
+            }
+        }
+        jumpRequested = false;
+
+        const VkExtent2D panelExtent{compare ? extent.width / 2 : extent.width, extent.height};
+        const auto traceExtent = controls.Uses(Renderer::Brute)
+            ? BruteForceExtent(panelExtent, scene->gpu.indexCount / 3) : panelExtent;
+        // Do not display a full-width or reduced-resolution sample on a new grid.
+        if (wasComparing != compare || lastGrid.width != traceExtent.width || lastGrid.height != traceExtent.height)
+        {
+            resetHistory();
+            scene->InvalidateTimings();
+            gpuTime.reset();
+            wasComparing = compare;
+            lastGrid = traceExtent;
+        }
+        const auto rightTime = compare ? scene->ReadTime(2 * frameIndex + 1, controls.other) : std::nullopt;
+        if (frameLimit && presented >= warmupFrames + maxFrameCountInFlight && rightTime)
+            rightSamples.push_back(*rightTime);
+
+        if (graphEnabled != controls.showGraph || graphLeft != controls.renderer || (compare && graphRight != controls.other))
+        {
+            resetHistory();
+            graphEnabled = controls.showGraph;
+            graphLeft = controls.renderer;
+            graphRight = controls.other;
+        }
+        if (drawUi && graphEnabled)
+        {
+            // This slot's fence has signaled. Match the timestamp queries to
+            // the interval saved when this same submission was presented.
+            const auto& sample = presentations[frameIndex];
+            if (sample.intervalMs > 0)
+                history.Record(sample.time, sample.intervalMs, gpuTime, rightTime);
+            debugMenu.DrawGraphs(history, controls, compare, extent, traceExtent);
+        }
+        else if (drawUi && compare)
+            debugMenu.DrawComparison(controls, panelExtent, traceExtent, gpuTime, rightTime, fps);
+        else if (drawUi && controls.showFps)
+            debugMenu.DrawFps(fps);
+
+        // -------------------------------------------------- UPDATE SHADER DATA -------------------------------------------------- //
 
 		shaderData.modelMatrix = transform.GetModelMatrix();
         shaderData.viewMatrix = camera.GetViewMatrix();
-        const float aspectRatio = static_cast<float>(windowWidth) / static_cast<float>(windowHeight);
+        const float aspectRatio = static_cast<float>(panelExtent.width) / static_cast<float>(panelExtent.height);
         shaderData.projectionMatrix = camera.GetProjectionMatrix(aspectRatio);
         shaderData.normalMatrix = transform.GetNormalMatrix();
-        shaderData.lightPosition = glm::vec3(4.0f, 10.0f, 0.0f); // TODO: Implement Light classes: PointLight, DirectionalLight, SpotLight, etc...
-        std::memcpy(shaderDataBuffers[frameIndex].allocationInfo.pMappedData, &shaderData, sizeof(ShaderData));
+        shaderData.lightPosition = controls.lightPosition;
+        WalkData walkData{};
+        if (const auto* preset = controls.walk)
+        {
+            const float scale = preset->scale;
+            auto forward = walkForward();
+            const auto right = glm::cross(forward, glm::vec3(0, 1, 0));
+            auto feet = player.feet;
+            if (walkProfile)
+            {
+                // Replay the same movement twice, changing only the viewing direction.
+                // The second view faces the dining table in Breakfast Room.
+                const uint32_t phase = presented < warmupFrames ? 0 : (presented - warmupFrames) % 120;
+                const uint32_t step = phase % 60;
+                if (step == 0) routePlayer = player;
+                const float speed = step < 15 || step >= 45 ? 1.f : -1.f;
+                routePlayer.Update(scene->walkMap, right * speed, 0, step == 7, controls.mirror, 1.f / 60.f);
+                feet = routePlayer.feet;
+                if (phase >= 60)
+                {
+                    forward = glm::normalize(glm::vec3(-0.13f, 0, -1));
+                    const auto look = glm::normalize(forward + glm::vec3(0, -0.282f, 0));
+                    shaderData.viewMatrix = glm::lookAt(glm::vec3(0), look, glm::vec3(0, 1, 0));
+                }
+            }
+            // A reproducible side step for bounded screenshot tests.
+            if (!walkProfile && frameLimit && controls.animate)
+            {
+                const float stride = 0.65f * scale * std::sin(float(presented % 120) * glm::two_pi<float>() / 120.0f);
+                feet = scene->walkMap.Move(player.feet, right * stride, controls.mirror);
+            }
+            const auto view = scene->walkMap.View(feet, shaderData.viewMatrix, controls.thirdPerson, controls.mirror);
+            shaderData.viewMatrix = view.view;
+            walkData.player = glm::vec4(feet, scale);
+            walkData.facing = {forward.x, forward.z, view.showBody ? 1.f : 0.f, controls.puddles ? 1.f : 0.f};
+            walkData.reflections = controls.reflections;
+            walkData.mirror = glm::vec4(preset->mirror, controls.mirror ? 1.f : 0.f);
+        }
+        else if (controls.animate)
+        {
+            // Moving a single rigid scene by M is equivalent to viewing it with V*M
+            // and moving the world light by inverse(M). Both BVHs stay in scene space.
+            const float phase = frameLimit ? float(presented % 120) * glm::two_pi<float>() / 120.0f
+                                           : static_cast<float>(motionTime);
+            const glm::vec3 offset(0.8f * std::sin(phase), 0.35f * std::sin(2.0f * phase), 0.0f);
+            const auto motion = glm::rotate(glm::translate(glm::mat4(1.0f), offset),
+                phase, glm::vec3(0, 1, 0));
+            shaderData.viewMatrix *= motion;
+            shaderData.lightPosition = glm::vec3(glm::inverse(motion) * glm::vec4(controls.lightPosition, 1.0f));
+            motionTime += deltaTime;
+        }
+        const bool hasRaster = controls.Uses(Renderer::Raster);
+        const auto& frame = shaderDataBuffers[frameIndex];
+        const VkDeviceAddress walkAddress = controls.walk ? frame.GetDeviceAddress() + offsetof(FrameUniforms, walk) : 0;
+        if (hasRaster || controls.walk)
+        {
+            const FrameUniforms uniforms{shaderData, walkData};
+            std::memcpy(frame.GetMappedData(), &uniforms, sizeof(uniforms));
+            if (!frame.Flush())
+            {
+                frameFailed = true;
+                break;
+            }
+        }
 
-        // -------------------------------------------------- RECORD COMMAND BUFFER -------------------------------------------------- // 
+        // -------------------------------------------------- RECORD COMMAND BUFFER -------------------------------------------------- //
 
 		VkCommandBuffer commandBuffer = commandBuffers[frameIndex];
-		vkCheckErrors(vkResetCommandBuffer(commandBuffer, 0));
+        if (vkCheckErrors(vkResetCommandBuffer(commandBuffer, 0)) != VK_SUCCESS)
+        {
+            frameFailed = true;
+            break;
+        }
 
-		const VkCommandBufferBeginInfo commandBufferBeginInfo{ 
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, 
+		const VkCommandBufferBeginInfo commandBufferBeginInfo{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         };
-        vkCheckErrors(vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo));
+        if (vkCheckErrors(vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo)) != VK_SUCCESS)
+        {
+            frameFailed = true;
+            break;
+        }
 
 		const std::array<VkImageMemoryBarrier2, 2> outputBarriers{
 			VkImageMemoryBarrier2{
@@ -1874,33 +1697,37 @@ int main()
 				.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 				.newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.image = images[imageIndex],
 				.subresourceRange{
-                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                    .levelCount = 1, 
+                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                    .levelCount = 1,
                     .layerCount = 1,
                 },
 			},
 			VkImageMemoryBarrier2{
 				.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-				.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+				.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
 				.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-				.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+				.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
 				.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 				.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 				.newLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+				.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 				.image = depthImage,
 				.subresourceRange{
-                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 
-                    .levelCount = 1, 
+                    .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                    .levelCount = 1,
                     .layerCount = 1,
                 },
 			},
 		};
-		
+
         const VkDependencyInfo barrierDependencyInfo{
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
-            .imageMemoryBarrierCount = 2, 
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = hasRaster ? 2u : 1u,
             .pImageMemoryBarriers = outputBarriers.data(),
         };
         vkCmdPipelineBarrier2(commandBuffer, &barrierDependencyInfo);
@@ -1929,47 +1756,69 @@ int main()
             },
 		};
 
-		const VkRenderingInfo renderingInfo{
-			.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-			.renderArea{
-                .extent{
-                    .width = static_cast<uint32_t>(windowWidth), 
-                    .height = static_cast<uint32_t>(windowHeight),
-                },
-            },
-			.layerCount = 1,
-			.colorAttachmentCount = 1,
-			.pColorAttachments = &colourAttachmentInfo,
-			.pDepthAttachment = &depthAttachmentInfo,
-		};
-		vkCmdBeginRendering(commandBuffer, &renderingInfo);
-		
-        const VkViewport viewport{
-            .width = static_cast<float>(windowWidth), 
-            .height = static_cast<float>(windowHeight),
-            .minDepth = 0.0f, 
-            .maxDepth = 1.0f,
-        };
-		vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-		
-        const VkRect2D scissor{ 
-            .extent{ 
-                .width = static_cast<uint32_t>(windowWidth),
-                .height = static_cast<uint32_t>(windowHeight),
-            },
-        };
-		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-		vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+        const auto viewProjection = shaderData.projectionMatrix * shaderData.viewMatrix;
+        for (uint32_t pane = 0; pane < (compare ? 2u : 1u); ++pane)
+        {
+            const auto mode = pane ? controls.other : controls.renderer;
+            const bool trace = mode != Renderer::Raster;
+            const uint32_t slot = 2 * frameIndex + pane;
+            VkRect2D panel{{int32_t(pane * panelExtent.width), 0}, panelExtent};
+            if (pane) panel.extent.width = extent.width - panelExtent.width;
+            const bool scaled = traceExtent.width != panel.extent.width || traceExtent.height != panel.extent.height;
+            VkRect2D area{.extent = traceExtent};
+            if (trace && !controls.walk && !scaled && mode != Renderer::Brute)
+                area = scene->ProjectBounds(viewProjection, traceExtent);
 
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+            scene->BeginTiming(commandBuffer, slot, mode, debugMenuOpen || frameLimit || compare);
+            if (trace)
+            {
+                scene->lastTraceExtent = area.extent;
+                if (IsCompute(mode))
+                    RecordSoftwareRT(commandBuffer, scene->software, area, {
+                        shaderData.modelMatrix, shaderData.viewMatrix, shaderData.projectionMatrix,
+                        controls.shadows, mode == Renderer::Software, shaderData.lightPosition, walkAddress, traceExtent});
+                else
+                    scene->hardware->Record(commandBuffer, frameIndex, traceExtent, area,
+                        viewProjection, shaderData.lightPosition, controls.shadows, walkAddress);
+                scene->EndTiming(commandBuffer, slot);
+            }
 
-        // The code that renders the mesh
-        const VkDeviceSize vertexOffset = 0;
-		vkCmdBindVertexBuffers(commandBuffer, 0, 1, &meshBuffer, &vertexOffset);
-		vkCmdBindIndexBuffer(commandBuffer, meshBuffer, vertexSize, VK_INDEX_TYPE_UINT32);
-   		vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VkDeviceAddress), &shaderDataBuffers[frameIndex].deviceAddress);
-		vkCmdDrawIndexed(commandBuffer, meshIndexCount, 1, 0, 0, 0);
-		vkCmdEndRendering(commandBuffer);
+            // Disjoint render areas preserve the other pane. Present each result before
+            // the next compute dispatch can reuse the same storage image.
+            const VkRenderingInfo renderingInfo{
+                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                .renderArea = panel,
+                .layerCount = 1,
+                .colorAttachmentCount = 1,
+                .pColorAttachments = &colourAttachmentInfo,
+                .pDepthAttachment = trace ? nullptr : &depthAttachmentInfo,
+            };
+            vkCmdBeginRendering(commandBuffer, &renderingInfo);
+            const VkViewport viewport{
+                .x = float(panel.offset.x),
+                .width = float(panel.extent.width),
+                .height = float(panel.extent.height),
+                .maxDepth = 1.0f,
+            };
+            vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+            VkRect2D scissor = panel;
+            if (trace && !scaled)
+            {
+                scissor = area;
+                scissor.offset.x += panel.offset.x;
+            }
+            if (scissor.extent.width && scissor.extent.height)
+            {
+                vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+                scene->Draw(commandBuffer, mode, frameIndex, frame.GetDeviceAddress(),
+                    {{viewport.x, 0.f}, {traceExtent.width / viewport.width, traceExtent.height / viewport.height}});
+            }
+            vkCmdEndRendering(commandBuffer);
+            if (!trace) scene->EndTiming(commandBuffer, slot);
+        }
+
+        if (drawUi)
+            debugMenu.Record(commandBuffer, images[imageIndex], imageViews[imageIndex], extent);
 
 		const VkImageMemoryBarrier2 barrierPresent{
 			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -1979,27 +1828,33 @@ int main()
 			.dstAccessMask = 0,
 			.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
 			.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 			.image = images[imageIndex],
 			.subresourceRange{
-                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, 
-                .levelCount = 1, 
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .levelCount = 1,
                 .layerCount = 1,
             },
 		};
 
 		const VkDependencyInfo barrierPresentDependencyInfo{
-            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 
-            .imageMemoryBarrierCount = 1, 
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
             .pImageMemoryBarriers = &barrierPresent,
         };
 		vkCmdPipelineBarrier2(commandBuffer, &barrierPresentDependencyInfo);
-		vkCheckErrors(vkEndCommandBuffer(commandBuffer));
+        if (vkCheckErrors(vkEndCommandBuffer(commandBuffer)) != VK_SUCCESS)
+        {
+            frameFailed = true;
+            break;
+        }
 
-        // -------------------------------------------------- SUBMIT QUEUE -------------------------------------------------- // 
+        // -------------------------------------------------- SUBMIT QUEUE -------------------------------------------------- //
 
 		const VkSemaphoreSubmitInfo waitSemaphoreInfo{
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, 
-            .semaphore = imageAcquireSemaphores[frameIndex], 
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = imageAcquireSemaphores[frameIndex],
             .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         };
 		const VkCommandBufferSubmitInfo commandBufferSubmitInfo{
@@ -2009,7 +1864,7 @@ int main()
 		const VkSemaphoreSubmitInfo signalSemaphoreInfo{
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = renderCompleteSemaphores[imageIndex],
-            .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
         };
 		const VkSubmitInfo2 submitInfo{
 			.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
@@ -2020,10 +1875,16 @@ int main()
 			.signalSemaphoreInfoCount = 1,
 			.pSignalSemaphoreInfos = &signalSemaphoreInfo,
 		};
-		vkCheckErrors(vkQueueSubmit2(queue, 1, &submitInfo, fences[frameIndex]));
+        if (vkCheckErrors(vkResetFences(device, 1, &fences[frameIndex])) != VK_SUCCESS ||
+            vkCheckErrors(vkQueueSubmit2(queue, 1, &submitInfo, fences[frameIndex])) != VK_SUCCESS)
+        {
+            frameFailed = true;
+            break;
+        }
 
-		frameIndex = (frameIndex + 1) % maxFrameCountInFlight;
-		
+        const uint32_t submittedSlot = frameIndex;
+        frameIndex = (frameIndex + 1) % maxFrameCountInFlight;
+
         VkPresentInfoKHR presentInfo{
 			.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
 			.waitSemaphoreCount = 1,
@@ -2032,35 +1893,96 @@ int main()
 			.pSwapchains = &swapchain,
 			.pImageIndices = &imageIndex
 		};
-		
-        // -------------------------------------------------- PRESENT QUEUE -------------------------------------------------- // 
 
-        result = vkCheckErrors(vkQueuePresentKHR(queue, &presentInfo));
-        if (result == VK_ERROR_OUT_OF_DATE_KHR)
+        // -------------------------------------------------- PRESENT QUEUE -------------------------------------------------- //
+
+        result = vkQueuePresentKHR(queue, &presentInfo);
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
+        {
+            ++presented;
+            ++fpsFrames;
+            const double now = glfwGetTime();
+            if (graphEnabled)
+            {
+                if (previousPresent > 0)
+                    presentations[submittedSlot] = {now, 1000.0 * (now - previousPresent)};
+                previousPresent = now;
+            }
+            const double elapsed = now - fpsStart;
+            // Keep the display stable and count only successful presentations.
+            if (elapsed >= 0.25)
+            {
+                fps = fpsFrames / elapsed;
+                fpsStart = now;
+                fpsFrames = 0;
+                if (now >= nextFpsLog)
+                {
+                    Log::Verbose("MAINLOOP", "FPS: {:.1f}", fps);
+                    nextFpsLog = now + 1.0;
+                }
+                if (!debugMenuAvailable && controls.showFps)
+                    glfwSetWindowTitle(window, std::format("GPU-Pro Project | {:.1f} FPS", fps).c_str());
+            }
+        }
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
         {
             updateSwapchain = true;
         }
         else if (result != VK_SUCCESS)
         {
-            Log::Error("VULKAN", "failed to queue present");
-            return -1;
+            Log::Error("VULKAN", "failed to queue present ({})", static_cast<int>(result));
+            frameFailed = true;
+            break;
         }
     }
 
-    // -------------------------------------------------- CLEANUP -------------------------------------------------- // 
+    // -------------------------------------------------- CLEANUP -------------------------------------------------- //
 
     // Wait until the device is idle.
 
     vkDeviceWaitIdle(device);
+    glfwSetWindowUserPointer(window, nullptr);
+    debugMenu.Shutdown();
 
-    // Destroy Graphics Pipeline 
-
-    vkDestroyPipeline(device, pipeline, nullptr);
-    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-
-    // Destroy Shader
-
-    vkDestroyShaderModule(device, shaderModule, nullptr);
+    if (frameLimit && !frameFailed && presented >= warmupFrames + maxFrameCountInFlight)
+    {
+        for (uint32_t frame = presented - maxFrameCountInFlight; frame < presented; ++frame)
+        {
+            const auto slot = 2 * (frame % maxFrameCountInFlight);
+            if (const auto ms = scene->ReadTime(slot, controls.renderer))
+                recordSample(frame, *ms);
+            if (wasComparing)
+                if (const auto ms = scene->ReadTime(slot + 1, controls.other))
+                    rightSamples.push_back(*ms);
+        }
+        if (walkProfile && samples.size() == presented - warmupFrames)
+        {
+            for (size_t side = 0; side < 2; ++side)
+            {
+                std::vector<double> times;
+                for (size_t i = 0; i < samples.size(); ++i)
+                    if ((i / 60) % 2 == side) times.push_back(samples[i]);
+                if (times.empty()) continue;
+                std::ranges::sort(times);
+                const size_t n = times.size();
+                Log::Info("ROUTE", "{} {} samples, median {:.4f} ms, p95 {:.4f} ms",
+                    side ? "side" : "mirror", n, (times[(n-1)/2] + times[n/2]) * 0.5, times[(95*n-1)/100]);
+            }
+        }
+        const auto summarize = [&](std::vector<double>& values, const char* label) {
+            if (values.empty()) return;
+            std::ranges::sort(values);
+            const size_t n = values.size();
+            Log::Info("PROFILE", "{}{} GPU samples after {} warmup frames, median {:.4f} ms, p95 {:.4f} ms",
+                label, n, warmupFrames, (values[(n - 1) / 2] + values[n / 2]) * 0.5, values[(95 * n - 1) / 100]);
+        };
+        summarize(samples, wasComparing ? "Left " : "");
+        if (wasComparing) summarize(rightSamples, "Right ");
+    }
+    scene.reset();
+    for (auto& buffer : shaderDataBuffers)
+        buffer.Destroy();
+    Log::Info("MAIN", "presented {} frames", presented);
 
     // Destroy Sync Objects
 
@@ -2074,44 +1996,13 @@ int main()
     }
 
     // Destroy Command Pool
-    
+
     vkDestroyCommandPool(device, commandPool, nullptr);
-
-    // Destroy Shader Buffers
-
-    for (ShaderDataBuffer& shaderDataBuffer : shaderDataBuffers)
-    {
-        vmaDestroyBuffer(allocator, shaderDataBuffer.buffer, shaderDataBuffer.allocation);
-    }
-
-    // Destroy Texture
-	
-    vkDestroyImageView(device, texture.view, nullptr);
-    vkDestroySampler(device, texture.sampler, nullptr);
-	vmaDestroyImage(allocator, texture.image, texture.allocation);
-
-    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
-	vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-
-    // Destroy Mesh
-
-    vmaDestroyBuffer(allocator, meshBuffer, meshAllocation);
 
     // Destroy Swapchain
 
-    for (VkSemaphore& semaphore : renderCompleteSemaphores)
-    {
-        vkDestroySemaphore(device, semaphore, nullptr);
-    }
-    vkDestroyImageView(device, depthImageView, nullptr);
-    vmaDestroyImage(allocator, depthImage, depthImageAllocation);
-    for (VkImageView& imageView : imageViews)
-    {
-        vkDestroyImageView(device, imageView, nullptr);
-    }
-    imageViews.clear();
-    images.clear();
-    vkDestroySwapchainKHR(device, swapchain, nullptr); 
+    DestroySwapchainAttachments();
+    vkDestroySwapchainKHR(device, swapchain, nullptr);
 
     // Destroy Vulkan Context
 
@@ -2119,7 +2010,7 @@ int main()
     vkDestroyDevice(device, nullptr);
     vkDestroySurfaceKHR(instance, surface, nullptr);
 #ifndef NDEBUG
-    PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugUtilsMessengerEXT = 
+    PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugUtilsMessengerEXT =
         reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT"));
     if (destroyDebugUtilsMessengerEXT != nullptr)
     {
@@ -2127,14 +2018,16 @@ int main()
     }
 #endif
     vkDestroyInstance(instance, nullptr);
-    
+
     // Destroy Window and terminate GLFW
 
     glfwDestroyWindow(window);
     glfwTerminate();
 
+    if (frameLimit && presented != frameLimit) frameFailed = true;
+    if (frameFailed)
+        Log::Error("MAIN", "frame rendering failed");
     Log::Info("MAIN", "terminated");
 
-    return 0;
+    return frameFailed ? -1 : 0;
 }
-

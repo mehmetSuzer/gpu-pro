@@ -1,0 +1,38 @@
+// Vertex (engine/vertex.hpp) is 14 tightly packed floats: position, normal, tangent, colour (3 each), texCoord (2).
+// Reading the buffer as floats avoids any difference between C++ and Slang in how float3 members are laid out.
+// Must match the static_asserts in engine/software_rt.cpp.
+static const uint VERTEX_FLOAT_COUNT = 14;
+static const uint VERTEX_POSITION_OFFSET = 0;
+static const uint VERTEX_NORMAL_OFFSET = 3;
+static const uint VERTEX_TEXCOORD_OFFSET = 12;
+
+// Must match GpuMaterial in engine/gpu_scene.hpp (same as in shaders/shader.slang).
+struct Material
+{
+    float4 baseColour;
+    float3 emissive;
+    float metallic;
+    float roughness;
+    float alphaCutoff;
+    uint alphaMode; // 0 = opaque, 1 = mask (alpha test), 2 = blend
+    uint isDoubleSided;
+    uint baseColourTexture;
+    uint metallicRoughnessTexture;
+    uint normalTexture;
+    uint emissiveTexture;
+};
+
+static const uint ALPHA_MODE_MASK = 1;
+
+// Must match SceneData in engine/gpu_scene.cpp. Written once when the backend is created.
+struct SceneData
+{
+    float* vertices;         // GpuScene::vertexBuffer
+    uint* indices;           // GpuScene::indexBuffer, three per triangle
+    Material* materials;     // GpuScene::materialBuffer
+    uint* triangleMaterials; // material index of each triangle
+    uint triangleCount;
+};
+
+[[vk::binding(0, 0)]]
+Sampler2D textures[];
